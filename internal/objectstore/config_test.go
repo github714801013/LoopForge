@@ -186,6 +186,40 @@ func TestConfigureFromEnvDisabled(t *testing.T) {
 	}
 }
 
+func TestConfigureFromEnvRequiredReportsMissingKeys(t *testing.T) {
+	const secret = "test-only-secret-value"
+	Configure(Settings{})
+	t.Cleanup(func() { Configure(Settings{}) })
+
+	setS3Env(t, map[string]string{
+		envRequired:        "true",
+		envSecretAccessKey: secret,
+	})
+	err := ConfigureFromEnv(context.Background())
+	if err == nil || !strings.Contains(err.Error(), envBucket) {
+		t.Fatalf("missing bucket error = %v, want mention of %s", err, envBucket)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error leaks secret: %v", err)
+	}
+
+	setS3Env(t, map[string]string{
+		envRequired:        "true",
+		envBucket:          "bucket",
+		envSecretAccessKey: secret,
+	})
+	err = ConfigureFromEnv(context.Background())
+	if err == nil || !strings.Contains(err.Error(), envEndpoint) {
+		t.Fatalf("missing endpoint error = %v, want mention of %s", err, envEndpoint)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error leaks secret: %v", err)
+	}
+	if Enabled() {
+		t.Fatal("store enabled after failed configuration")
+	}
+}
+
 func TestConfigureFromEnvPingFailure(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
