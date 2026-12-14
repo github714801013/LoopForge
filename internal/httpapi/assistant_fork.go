@@ -2,14 +2,11 @@ package httpapi
 
 import (
 	"agentflow/internal/domain"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"github.com/gin-gonic/gin"
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -192,23 +189,7 @@ func copyForkAttachment(from, to int64, id, project string) (domain.AssistantAtt
 	if err != nil || len(data) > workbenchAttachmentLimit {
 		return domain.AssistantAttachment{}, os.ErrInvalid
 	}
-	token := make([]byte, 16)
-	if _, err = rand.Read(token); err != nil {
-		return domain.AssistantAttachment{}, err
-	}
-	record.ID = hex.EncodeToString(token)
-	dir := workbenchAttachmentDir(to)
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return domain.AssistantAttachment{}, err
-	}
-	if err = os.WriteFile(filepath.Join(dir, record.ID+".bin"), data, 0600); err != nil {
-		return domain.AssistantAttachment{}, err
-	}
-	raw, _ := json.Marshal(record)
-	if err = os.WriteFile(filepath.Join(dir, record.ID+".json"), raw, 0600); err != nil {
-		return domain.AssistantAttachment{}, err
-	}
-	return record.AssistantAttachment, nil
+	return saveWorkbenchAttachment(to, record.Name, record.MimeType, data, record.ProjectID)
 }
 
 // editSession replaces the main transcript from the edited user turn onward.
