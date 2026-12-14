@@ -1,9 +1,15 @@
 package repo
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"strings"
 	"testing"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/objectstore"
 )
 
 func putTestSkill(t *testing.T, s *Store, id string) {
@@ -126,5 +132,270 @@ func TestSkillFileModeNormalization(t *testing.T) {
 	}
 	if got := domain.NormalizeSkillFileMode(0o755); got != 0o755 {
 		t.Fatalf("unexpected mode: %o", got)
+	}
+}
+
+// enableRepoObjectStorage 为 repo 测试配置内存对象存储，结束后恢复为未启用。
+func enableRepoObjectStorage(t *testing.T) *objectstore.MemoryStore {
+	t.Helper()
+	objects := objectstore.NewMemoryStore()
+	objectstore.Configure(objectstore.Settings{Store: objects, Prefix: "loopforge/"})
+	t.Cleanup(func() { objectstore.Configure(objectstore.Settings{}) })
+	return objects
+}
+
+func skillFileRows(t *testing.T, s *Store, skillID string) []skillFileRow {
+	t.Helper()
+	var rows []skillFileRow
+	if err := s.DB.Where("skill_id = ?", skillID).Order("path").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func shaHex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestSkillFilesUseObjectStorageAndFallback(t *testing.T) {
+	s, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	putTestSkill(t, s, "s3-skill")
+	objects := enableRepoObjectStorage(t)
+	ctx := context.Background()
+
+	files := []SkillFileInput{
+		{Path: "assets/logo.png", Content: []byte{0x89, 0x50, 0x4e, 0x47}, Mode: 0o644},
+		{Path: "scripts/run.sh", Content: []byte("#!/bin/sh\n"), Mode: 0o755},
+	}
+	if err := s.PutSkillFiles("s3-skill", files); err != nil {
+		t.Fatal(err)
+	}
+
+	rows := skillFileRows(t, s, "s3-skill")
+	if len(rows) != 2 {
+		t.Fatalf("rows=%#v", rows)
+	}
+	for _, row := range rows {
+		wantKey := "loopforge/skills/s3-skill/" + row.Path
+		if row.StorageKey != wantKey {
+			t.Fatalf("storage key=%q want %q", row.StorageKey, wantKey)
+		}
+		if len(row.Content) != 0 {
+			t.Fatalf("row %s still carries DB content: %d bytes", row.Path, len(row.Content))
+		}
+		head, err := objects.Head(ctx, row.StorageKey)
+		if err != nil {
+			t.Fatalf("object missing for %s: %v", row.Path, err)
+		}
+		if head.Size != row.Size || head.SHA256 != row.SHA256 {
+			t.Fatalf("object metadata %#v != row %#v", head, row)
+		}
+	}
+
+	contents := s.SkillFileContents("s3-skill")
+	if len(contents) != 2 || string(contents["scripts/run.sh"]) != "#!/bin/sh\n" || len(contents["assets/logo.png"]) != 4 {
+		t.Fatalf("contents=%#v", contents)
+	}
+	if content, ok := s.SkillFileContent("s3-skill", "assets/logo.png"); !ok || len(content) != 4 {
+		t.Fatalf("single load=%d %v", len(content), ok)
+	}
+	refs := s.SkillFileRefs("s3-skill")
+	if len(refs) != 2 || refs[0].Size != 4 || refs[1].Mode != 0o755 {
+		t.Fatalf("refs=%#v", refs)
+	}
+
+	// 迁移前写入的行正文仍在 content 列。
+	legacy := []byte("legacy body")
+	if err := s.DB.Create(&skillFileRow{
+		SkillID: "s3-skill", Path: "legacy.txt", Content: legacy,
+		Size: int64(len(legacy)), SHA256: shaHex(legacy), UnixMode: 0o644,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if content, ok := s.SkillFileContent("s3-skill", "legacy.txt"); !ok || string(content) != "legacy body" {
+		t.Fatalf("legacy content=%q ok=%v", content, ok)
+	}
+	if got := s.SkillFileContents("s3-skill")["legacy.txt"]; string(got) != "legacy body" {
+		t.Fatalf("legacy batch content=%q", got)
+	}
+}
+
+func TestSkillObjectsRemovedOnReplaceAndDelete(t *testing.T) {
+	s, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	putTestSkill(t, s, "s3-replace")
+	objects := enableRepoObjectStorage(t)
+	ctx := context.Background()
+
+	if err := s.PutSkillFiles("s3-replace", []SkillFileInput{
+		{Path: "a.txt", Content: []byte("a")},
+		{Path: "b.txt", Content: []byte("b")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keyA, keyB := "loopforge/skills/s3-replace/a.txt", "loopforge/skills/s3-replace/b.txt"
+	for _, key := range []string{keyA, keyB} {
+		if _, err := objects.Head(ctx, key); err != nil {
+			t.Fatalf("object %s missing after upload: %v", key, err)
+		}
+	}
+
+	if err := s.PutSkillFiles("s3-replace", []SkillFileInput{{Path: "c.txt", Content: []byte("c")}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{keyA, keyB} {
+		if _, err := objects.Head(ctx, key); !errors.Is(err, objectstore.ErrNotFound) {
+			t.Fatalf("replaced object %s still exists: %v", key, err)
+		}
+	}
+	keyC := "loopforge/skills/s3-replace/c.txt"
+	if head, err := objects.Head(ctx, keyC); err != nil || head.Size != 1 {
+		t.Fatalf("new object missing: %#v %v", head, err)
+	}
+
+	if err := s.DeleteSkillFile("s3-replace", "c.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := objects.Head(ctx, keyC); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("deleted file object still exists: %v", err)
+	}
+
+	if err := s.PutSkillFiles("s3-replace", []SkillFileInput{
+		{Path: "x.txt", Content: []byte("x")},
+		{Path: "y.txt", Content: []byte("y")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteSkillFiles("s3-replace"); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"loopforge/skills/s3-replace/x.txt", "loopforge/skills/s3-replace/y.txt"} {
+		if _, err := objects.Head(ctx, key); !errors.Is(err, objectstore.ErrNotFound) {
+			t.Fatalf("DeleteSkillFiles left object %s: %v", key, err)
+		}
+	}
+
+	if err := s.PutSkillFiles("s3-replace", []SkillFileInput{{Path: "z.txt", Content: []byte("z")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteSkill("s3-replace"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := objects.Head(ctx, "loopforge/skills/s3-replace/z.txt"); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("DeleteSkill left an object: %v", err)
+	}
+}
+
+func TestSkillTransactionFailureLeavesNoNewObjects(t *testing.T) {
+	s, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	objects := enableRepoObjectStorage(t)
+	ctx := context.Background()
+
+	// 技能不存在，manifest 刷新会回滚上传后的事务。
+	err = s.PutSkillFiles("ghost", []SkillFileInput{{Path: "a.txt", Content: []byte("x")}})
+	if err == nil {
+		t.Fatal("expected missing skill rejection")
+	}
+	if _, err := objects.Head(ctx, "loopforge/skills/ghost/a.txt"); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("failed transaction left an object: %v", err)
+	}
+
+	// create 遇到已存在的 id 必须失败，且不能动它的旧对象。
+	putTestSkill(t, s, "snap-skill")
+	if err := s.PutSkillFiles("snap-skill", []SkillFileInput{{Path: "old.txt", Content: []byte("old")}}); err != nil {
+		t.Fatal(err)
+	}
+	err = s.PutSkillSnapshot(domain.SkillDefinition{ID: "snap-skill", Name: "Duplicate"}, []SkillFileInput{{Path: "new.txt", Content: []byte("new")}}, true)
+	if !errors.Is(err, ErrSkillExists) {
+		t.Fatalf("expected ErrSkillExists, got %v", err)
+	}
+	if _, err := objects.Head(ctx, "loopforge/skills/snap-skill/new.txt"); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("failed snapshot left a new object: %v", err)
+	}
+	if _, err := objects.Head(ctx, "loopforge/skills/snap-skill/old.txt"); err != nil {
+		t.Fatalf("failed snapshot removed the old object: %v", err)
+	}
+}
+
+func TestSkillObjectReadFailures(t *testing.T) {
+	s, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	putTestSkill(t, s, "read-skill")
+	objects := enableRepoObjectStorage(t)
+	ctx := context.Background()
+	if err := s.PutSkillFiles("read-skill", []SkillFileInput{{Path: "a.txt", Content: []byte("good")}}); err != nil {
+		t.Fatal(err)
+	}
+	key := "loopforge/skills/read-skill/a.txt"
+
+	if err := objects.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if content, ok := s.SkillFileContent("read-skill", "a.txt"); ok || content != nil {
+		t.Fatalf("missing object must not read empty: %q %v", content, ok)
+	}
+	if got := s.SkillFileContents("read-skill"); got != nil {
+		t.Fatalf("batch read must fail entirely: %#v", got)
+	}
+
+	// 被篡改的对象无法通过大小/SHA 校验。
+	if _, err := objects.Put(ctx, key, strings.NewReader("evil"), int64(len("evil")), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.SkillFileContent("read-skill", "a.txt"); ok {
+		t.Fatal("tampered object must not be served")
+	}
+
+	// 有 key 但对象存储未配置时必须明确读取失败。
+	objectstore.Configure(objectstore.Settings{})
+	if _, ok := s.SkillFileContent("read-skill", "a.txt"); ok {
+		t.Fatal("storage_key without object storage must fail")
+	}
+}
+
+type deleteFailStore struct {
+	*objectstore.MemoryStore
+}
+
+func (deleteFailStore) Delete(context.Context, string) error { return errors.New("delete boom") }
+
+func TestSkillDeleteSurvivesObjectStoreFailure(t *testing.T) {
+	s, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	putTestSkill(t, s, "fail-del-skill")
+	objects := objectstore.NewMemoryStore()
+	objectstore.Configure(objectstore.Settings{Store: deleteFailStore{objects}, Prefix: "loopforge/"})
+	t.Cleanup(func() { objectstore.Configure(objectstore.Settings{}) })
+
+	if err := s.PutSkillFiles("fail-del-skill", []SkillFileInput{{Path: "a.txt", Content: []byte("a")}}); err != nil {
+		t.Fatal(err)
+	}
+	key := "loopforge/skills/fail-del-skill/a.txt"
+	if err := s.DeleteSkillFile("fail-del-skill", "a.txt"); err != nil {
+		t.Fatalf("object delete failure must not block the row delete: %v", err)
+	}
+	if refs := s.SkillFileRefs("fail-del-skill"); len(refs) != 0 {
+		t.Fatalf("row still present: %#v", refs)
+	}
+	if _, err := objects.Head(context.Background(), key); err != nil {
+		t.Fatalf("expected the failed delete to leave the object: %v", err)
 	}
 }
