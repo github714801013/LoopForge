@@ -10,10 +10,13 @@ import (
 	"agentflow/internal/repo"
 )
 
-// saveWorkbenchAttachment stores one attachment in the object store. It is the
-// S3 branch of saveWorkbenchImage and the upload endpoint; size and permission
-// checks stay in the callers.
+// saveWorkbenchAttachment stores one attachment through the object store when
+// it is enabled, and keeps the legacy local sidecars otherwise. Size and
+// permission checks stay in the callers.
 func saveWorkbenchAttachment(userID int64, name, mimeType string, data []byte, projectIDs ...string) (domain.AssistantAttachment, error) {
+	if !attachmentstore.Enabled() {
+		return saveWorkbenchImage(userID, name, mimeType, data, projectIDs...)
+	}
 	token := make([]byte, 16)
 	if _, err := rand.Read(token); err != nil {
 		return domain.AssistantAttachment{}, err
