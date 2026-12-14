@@ -18,6 +18,8 @@ const (
 	envUsePathStyle    = "AGENTFLOW_S3_USE_PATH_STYLE"
 	envPrefix          = "AGENTFLOW_S3_PREFIX"
 	envRequired        = "AGENTFLOW_S3_REQUIRED"
+	// defaultPrefix 是未设置 AGENTFLOW_S3_PREFIX 或仅填空白时的默认前缀。
+	defaultPrefix = "loopforge/"
 )
 
 // FromEnv 解析 AGENTFLOW_S3_*；bucket 为空且非必需时返回未启用的零值。
@@ -60,7 +62,11 @@ func FromEnv() (Settings, error) {
 	if err != nil {
 		return Settings{}, err
 	}
-	prefix, err := normalizePrefix(os.Getenv(envPrefix))
+	rawPrefix := strings.TrimSpace(os.Getenv(envPrefix))
+	if rawPrefix == "" {
+		rawPrefix = defaultPrefix
+	}
+	prefix, err := normalizePrefix(rawPrefix)
 	if err != nil {
 		return Settings{}, err
 	}

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,8 @@ import (
 	"agentflow/internal/domain"
 	"agentflow/internal/objectstore"
 	"agentflow/internal/repo"
+
+	"github.com/gin-gonic/gin"
 )
 
 func attachmentGCDue(t *testing.T, h *assistantHandlers, now time.Time) []repo.AssistantAttachmentGC {
@@ -313,6 +316,143 @@ func TestAttachmentGCS3ConcurrentSweepsAreIdempotent(t *testing.T) {
 	}
 	if due := attachmentGCDue(t, h, time.Now().UTC()); len(due) != 0 {
 		t.Fatalf("concurrent sweeps left %d DB queue entries", len(due))
+	}
+}
+
+// 编辑会话截断消息后，被移除消息的附件进入数据库 GC 队列；sweep 删除无引用附件，保留仍被引用附件。
+func TestAttachmentGCS3EditSessionQueuesRemovedAttachments(t *testing.T) {
+	h, owner := workbenchFixture(t)
+	objects := enableS3WorkbenchAttachments(t, h.repo)
+	ctx := context.Background()
+
+	upload := func(name string) domain.AssistantAttachment {
+		t.Helper()
+		rec, saved := uploadWorkbenchFile(t, h, owner, "workbench", name, []byte(name))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("upload %s=%d %s", name, rec.Code, rec.Body.String())
+		}
+		return saved
+	}
+	kept, removed := upload("kept.txt"), upload("removed.txt")
+	removedRow, found, err := h.repo.AssistantAttachmentObject(ctx, owner.ID, removed.ID)
+	if err != nil || !found || removedRow.StorageKey == "" {
+		t.Fatalf("removed metadata row=%+v found=%v err=%v", removedRow, found, err)
+	}
+	keptRow, found, err := h.repo.AssistantAttachmentObject(ctx, owner.ID, kept.ID)
+	if err != nil || !found || keptRow.StorageKey == "" {
+		t.Fatalf("kept metadata row=%+v found=%v err=%v", keptRow, found, err)
+	}
+
+	session := domain.AssistantSession{
+		ID:        "chat-gc-edit",
+		ProjectID: "workbench",
+		UserID:    owner.ID,
+		Messages: []domain.AssistantMessage{
+			{Role: "user", Content: "第一条", AuthorID: owner.ID, Attachments: []domain.AssistantAttachment{kept}, CreatedAt: time.Now().UTC()},
+			{Role: "user", Content: "第二条", AuthorID: owner.ID, Attachments: []domain.AssistantAttachment{removed}, CreatedAt: time.Now().UTC()},
+		},
+	}
+	if err := h.repo.PutAssistantSession(owner.ID, session); err != nil {
+		t.Fatal(err)
+	}
+	saved, ok := h.repo.AssistantSession(owner.ID, session.ID)
+	if !ok {
+		t.Fatal("session lost after storing attachments")
+	}
+
+	body, _ := json.Marshal(gin.H{"messageIndex": 0, "content": "改写第一条", "updatedAt": saved.UpdatedAt})
+	c, rec := workbenchContext(owner, http.MethodPost, "/", bytes.NewBuffer(body))
+	c.Params = gin.Params{{Key: "id", Value: saved.ID}}
+	h.editSession(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("edit status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	due := attachmentGCDue(t, h, time.Now().UTC().Add(time.Minute))
+	if _, ok := attachmentGCByID(due, removed.ID); !ok {
+		t.Fatalf("DB queue=%+v; want removed attachment %s", due, removed.ID)
+	}
+	if _, ok := attachmentGCByID(due, kept.ID); !ok {
+		t.Fatalf("DB queue=%+v; want retained attachment %s queued for reference check", due, kept.ID)
+	}
+	if removedCount := h.sweepQueuedAttachments(); removedCount != 1 {
+		t.Fatalf("sweep removed %d attachments, want 1", removedCount)
+	}
+
+	if _, found, err := h.repo.AssistantAttachmentObjectIncludingDeleted(ctx, owner.ID, removed.ID); err != nil || found {
+		t.Fatalf("removed attachment metadata survived: found=%v err=%v", found, err)
+	}
+	if _, err := objects.Head(ctx, removedRow.StorageKey); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("removed attachment object survived: %v", err)
+	}
+	if _, found, err := h.repo.AssistantAttachmentObject(ctx, owner.ID, kept.ID); err != nil || !found {
+		t.Fatalf("referenced attachment metadata removed: found=%v err=%v", found, err)
+	}
+	if _, err := objects.Head(ctx, keptRow.StorageKey); err != nil {
+		t.Fatalf("referenced attachment object removed: %v", err)
+	}
+	if due := attachmentGCDue(t, h, time.Now().UTC()); len(due) != 0 {
+		t.Fatalf("sweep left %d DB queue entries", len(due))
+	}
+}
+
+// 共享分支编辑主讨论时，按替换前的主会话消息排队旧附件，即使分支本身不引用这些附件。
+func TestAttachmentGCS3EditSharedBranchQueuesReplacedMainAttachments(t *testing.T) {
+	h, a, b, _, main := sharedWorkbenchFixture(t)
+	objects := enableS3WorkbenchAttachments(t, h.repo)
+	ctx := context.Background()
+
+	rec, removed := uploadWorkbenchFile(t, h, a, "workbench", "main-removed.txt", []byte("main attachment"))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	removedRow, found, err := h.repo.AssistantAttachmentObject(ctx, a.ID, removed.ID)
+	if err != nil || !found || removedRow.StorageKey == "" {
+		t.Fatalf("removed metadata row=%+v found=%v err=%v", removedRow, found, err)
+	}
+	main.Messages = []domain.AssistantMessage{{
+		Role: "user", Content: "旧主讨论", AuthorID: a.ID,
+		Attachments: []domain.AssistantAttachment{removed}, CreatedAt: time.Now().UTC(),
+	}}
+	if err := h.repo.PutAssistantSession(a.ID, main); err != nil {
+		t.Fatal(err)
+	}
+	main, _ = h.repo.AssistantSession(a.ID, main.ID)
+	branch := domain.AssistantSession{
+		ID: "sop-branch-gc-main", UserID: b.ID, ProjectID: main.ProjectID, RunID: main.RunID,
+		Shared: true, ParentSessionID: main.ID, RootSessionID: main.ID,
+		Messages: []domain.AssistantMessage{{Role: "user", Content: "分支问题", AuthorID: b.ID}},
+	}
+	if err := h.repo.CreateAssistantSessionBranch(main, branch); err != nil {
+		t.Fatal(err)
+	}
+	branch, ok := h.repo.AssistantSession(b.ID, branch.ID)
+	if !ok {
+		t.Fatal("branch lost after create")
+	}
+
+	body, _ := json.Marshal(gin.H{"messageIndex": 0, "content": "改写主讨论", "updatedAt": branch.UpdatedAt})
+	c, rec := workbenchContext(b, http.MethodPost, "/", bytes.NewBuffer(body))
+	c.Params = gin.Params{{Key: "id", Value: branch.ID}}
+	h.editSession(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("edit status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	due := attachmentGCDue(t, h, time.Now().UTC().Add(time.Minute))
+	if _, ok := attachmentGCByID(due, removed.ID); !ok {
+		t.Fatalf("DB queue=%+v; want replaced main attachment %s", due, removed.ID)
+	}
+	if removedCount := h.sweepQueuedAttachments(); removedCount != 1 {
+		t.Fatalf("sweep removed %d attachments, want 1", removedCount)
+	}
+	if _, found, err := h.repo.AssistantAttachmentObjectIncludingDeleted(ctx, a.ID, removed.ID); err != nil || found {
+		t.Fatalf("removed attachment metadata survived: found=%v err=%v", found, err)
+	}
+	if _, err := objects.Head(ctx, removedRow.StorageKey); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("removed attachment object survived: %v", err)
+	}
+	if due := attachmentGCDue(t, h, time.Now().UTC()); len(due) != 0 {
+		t.Fatalf("sweep left %d DB queue entries", len(due))
 	}
 }
 

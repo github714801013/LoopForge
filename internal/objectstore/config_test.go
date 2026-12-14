@@ -130,6 +130,40 @@ func TestFromEnvOptions(t *testing.T) {
 	}
 }
 
+func TestFromEnvDefaultsEmptyPrefix(t *testing.T) {
+	for name, raw := range map[string]string{"空": "", "空白": "   "} {
+		t.Run(name, func(t *testing.T) {
+			setS3Env(t, map[string]string{
+				envBucket:   "bucket",
+				envEndpoint: "http://127.0.0.1:9000",
+				envPrefix:   raw,
+			})
+			settings, err := FromEnv()
+			if err != nil {
+				t.Fatalf("FromEnv: %v", err)
+			}
+			if settings.Prefix != "loopforge" {
+				t.Fatalf("Prefix = %q, want loopforge", settings.Prefix)
+			}
+		})
+	}
+}
+
+func TestFromEnvPreservesExplicitPrefix(t *testing.T) {
+	setS3Env(t, map[string]string{
+		envBucket:   "bucket",
+		envEndpoint: "http://127.0.0.1:9000",
+		envPrefix:   " custom/prefix/ ",
+	})
+	settings, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv: %v", err)
+	}
+	if settings.Prefix != "custom/prefix" {
+		t.Fatalf("Prefix = %q, want custom/prefix", settings.Prefix)
+	}
+}
+
 func TestFromEnvRejectsInvalidPrefix(t *testing.T) {
 	for _, prefix := range []string{"../evil", "/absolute", "a/../b", "a//b"} {
 		setS3Env(t, map[string]string{

@@ -70,6 +70,19 @@ func (r *AssistantRepo) PutAssistantAttachmentObject(ctx context.Context, object
 	})
 }
 
+// ListAssistantAttachmentObjects 按 owner、id 升序返回全部附件元数据行（含软删除）。
+func (r *AssistantRepo) ListAssistantAttachmentObjects(ctx context.Context) ([]AssistantAttachmentObject, error) {
+	var rows []assistantAttachmentObjectRow
+	if err := r.DB.WithContext(ctx).Order("owner_user_id, id").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	objects := make([]AssistantAttachmentObject, 0, len(rows))
+	for _, row := range rows {
+		objects = append(objects, row.object())
+	}
+	return objects, nil
+}
+
 // AssistantAttachmentObject returns the live metadata row. A missing row is
 // reported as (zero, false, nil) so callers can fall back to legacy storage
 // without mistaking a database error for an absent attachment.

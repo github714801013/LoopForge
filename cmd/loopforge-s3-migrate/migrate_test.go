@@ -464,6 +464,131 @@ func TestVerifyAssistantHashesPayloadWhenObjectMetadataIsMissing(t *testing.T) {
 	}
 }
 
+// 不存在的助手目录视为空目录：迁移与校验都不报错，也不中止后续领域。
+func TestMigrateAssistantMissingDirectorySucceeds(t *testing.T) {
+	f := newMigrateFixture(t)
+	ctx := context.Background()
+	missing := filepath.Join(f.dir, "missing")
+	report, err := migrate(ctx, f.store, missing, false, false)
+	if err != nil {
+		t.Fatalf("不存在的助手目录不应导致失败: %v", err)
+	}
+	if report.Scanned != 0 || report.Migrated != 0 || report.Skipped != 0 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+
+	st, _ := newBlobFixture(t)
+	content := []byte("skill payload")
+	insertSkillFile(t, st, "skill-1", "a.txt", content, bodySHA(content), "")
+	report, err = migrateSelected(ctx, st, migrateOptions{
+		AssistantDir: missing,
+		BatchSize:    200,
+		Only:         map[string]bool{"assistant": true, "skills": true},
+	})
+	if err != nil {
+		t.Fatalf("migrateSelected: %v", err)
+	}
+	if len(report.domains) != 2 || report.domains[0].name != "assistant" || report.domains[0].Scanned != 0 {
+		t.Fatalf("domains=%+v", report.domains)
+	}
+	if report.domains[1].name != "skills" || report.domains[1].Migrated != 1 {
+		t.Fatalf("后续领域未继续迁移: %+v", report.domains)
+	}
+}
+
+// verify 除本地 sidecar 外，还要校验数据库元数据行（包括没有本地 sidecar 的 S3 行）。
+func TestVerifyAssistantCoversDatabaseMetadataRows(t *testing.T) {
+	f := newMigrateFixture(t)
+	ctx := context.Background()
+
+	goodID := attachmentID("a")
+	missingID := attachmentID("b")
+	shaID := attachmentID("c")
+	sizeID := attachmentID("d")
+	deletedID := attachmentID("e")
+	emptyKeyID := attachmentID("f")
+
+	if _, err := attachmentstore.Save(ctx, testOwner, goodID, "good.txt", "text/plain", "project-1", []byte("good")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := attachmentstore.Save(ctx, testOwner, missingID, "missing.txt", "text/plain", "project-1", []byte("missing")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := attachmentstore.Save(ctx, testOwner, shaID, "sha.txt", "text/plain", "project-1", []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := attachmentstore.Save(ctx, testOwner, sizeID, "size.txt", "text/plain", "project-1", []byte("size-original")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := attachmentstore.Save(ctx, testOwner, deletedID, "deleted.txt", "text/plain", "project-1", []byte("deleted")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.PutAssistantAttachmentObject(ctx, repo.AssistantAttachmentObject{
+		OwnerUserID: testOwner,
+		ID:          emptyKeyID,
+		Name:        "empty.txt",
+		MimeType:    "text/plain",
+		SizeBytes:   1,
+		SHA256:      bodySHA([]byte("x")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.SoftDeleteAssistantAttachmentObject(ctx, testOwner, deletedID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.objects.Delete(ctx, attachmentKey(testOwner, missingID)); err != nil {
+		t.Fatal(err)
+	}
+	// 同长度不同内容暴露 SHA 不一致。
+	if _, err := f.objects.Put(ctx, attachmentKey(testOwner, shaID), bytes.NewReader([]byte("tampered")), 8, "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	// 不同长度暴露 size 不一致。
+	short := []byte("short")
+	if _, err := f.objects.Put(ctx, attachmentKey(testOwner, sizeID), bytes.NewReader(short), int64(len(short)), "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+
+	counted := &countingStore{Store: f.objects}
+	objectstore.Configure(objectstore.Settings{Store: counted})
+	// 使用不存在的助手目录，验证数据库行校验不依赖本地 sidecar。
+	report, err := migrate(ctx, f.store, filepath.Join(f.dir, "missing"), false, true)
+	if err == nil {
+		t.Fatal("verify 发现缺失/不一致时应非 0 退出")
+	}
+	if report.Scanned != 6 || report.Verified != 1 || report.Missing != 2 || report.Inconsistent != 2 ||
+		report.Skipped != 1 || report.Unmigrated != 0 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	if counted.writes != 0 {
+		t.Fatalf("verify 写入 %d 次", counted.writes)
+	}
+	if row, found, err := f.store.AssistantAttachmentObject(ctx, testOwner, goodID); err != nil || !found || row.StorageKey == "" {
+		t.Fatalf("verify 修改了元数据: row=%+v found=%v err=%v", row, found, err)
+	}
+	if row, found, err := f.store.AssistantAttachmentObjectIncludingDeleted(ctx, testOwner, deletedID); err != nil || !found || !row.IsDeleted {
+		t.Fatalf("verify 修改了软删除行: row=%+v found=%v err=%v", row, found, err)
+	}
+}
+
+// 本地 sidecar 已校验过的同一条目不应再被数据库行遍历重复计数。
+func TestVerifyAssistantDoesNotDoubleCountSidecarRows(t *testing.T) {
+	f := newMigrateFixture(t)
+	ctx := context.Background()
+	id := attachmentID("a")
+	f.writeAttachment(t, testOwner, id, "note.txt", "text/plain", "", []byte("payload"))
+	if report, err := migrate(ctx, f.store, f.dir, false, false); err != nil || report.Migrated != 1 {
+		t.Fatalf("准备迁移 report=%+v err=%v", report, err)
+	}
+	report, err := migrate(ctx, f.store, f.dir, false, true)
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if report.Scanned != 1 || report.Verified != 1 || report.Missing != 0 || report.Inconsistent != 0 || report.Failed != 0 {
+		t.Fatalf("sidecar 与元数据行被重复校验 report=%+v", report)
+	}
+}
+
 func TestParseOnlySelectsDomains(t *testing.T) {
 	all := []string{"assistant", "skills", "mcp", "artifacts", "previews", "issues"}
 	selected, err := parseOnly("")

@@ -251,6 +251,7 @@ func (h *assistantHandlers) editSession(c *gin.Context) {
 	// available. A replacement can remove the reply that identifies its CLI.
 	source.Executor = h.forkExecutor(c, source, user.ID)
 	var target []domain.AssistantSession
+	replaced := source
 	resultOwner, resultID := owner, source.ID
 	if source.Shared && source.ParentSessionID != "" {
 		main, ok := h.repo.SharedAssistantSession(source.RootSessionID)
@@ -271,12 +272,15 @@ func (h *assistantHandlers) editSession(c *gin.Context) {
 			return
 		}
 		target = append(target, main)
+		replaced = main
 		resultOwner, resultID = main.UserID, main.ID
 	}
 	if err := h.repo.ReplaceAssistantTurn(source, *body.MessageIndex, edited, target...); err != nil {
 		c.JSON(409, gin.H{"error": err.Error()})
 		return
 	}
+	// 被替换会话的旧消息附件交给 GC 队列，由引用检查决定保留或删除。
+	h.queueConversationAttachments(replaced)
 	saved, _ := h.repo.AssistantSession(resultOwner, resultID)
 	saved.Executor = h.forkExecutor(c, saved, user.ID)
 	c.JSON(200, saved)

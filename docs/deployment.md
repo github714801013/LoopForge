@@ -119,10 +119,22 @@ Set these keys in `.env`; `compose.yaml` passes them only to the platform contai
 | `AGENTFLOW_S3_ACCESS_KEY_ID`, `AGENTFLOW_S3_SECRET_ACCESS_KEY` | Optional static credential pair. When omitted, the AWS SDK default credential chain is used. |
 | `AGENTFLOW_S3_SESSION_TOKEN` | Optional session token for temporary static credentials. |
 | `AGENTFLOW_S3_USE_PATH_STYLE` | `true` by default, which most self-hosted endpoints need; use `false` for virtual-hosted-style buckets. |
-| `AGENTFLOW_S3_PREFIX` | Optional relative key prefix such as `loopforge/`; absolute paths and `..` are rejected. |
+| `AGENTFLOW_S3_PREFIX` | Optional relative key prefix; defaults to `loopforge/` when empty. Absolute paths and `..` are rejected. |
 | `AGENTFLOW_S3_REQUIRED` | Production sets `true`, so startup fails and names the missing key instead of silently falling back. Local and test installations leave it `false`. |
 
 Before starting a release that writes objects, apply `migrations/043_s3_object_storage.sql` to the deployment database. It adds the assistant attachment metadata and cross-instance collection tables plus the `storage_key` columns, and is safe to run more than once.
+
+Move existing local and database data into the bucket with the standalone migration command from the repository root. It reads the same `AGENTFLOW_S3_*` settings and `AGENTFLOW_MYSQL_DSN` (or `--mysql-dsn`) as the platform:
+
+```bash
+go run ./cmd/loopforge-s3-migrate --dry-run
+go run ./cmd/loopforge-s3-migrate
+go run ./cmd/loopforge-s3-migrate --verify
+```
+
+`--dry-run` prints the plan without writing objects or the database; the normal run uploads objects, backfills `storage_key` and writes assistant metadata rows, skipping items that are already migrated; `--verify` is read-only and checks migrated objects plus assistant attachment metadata rows against the bucket, exiting non-zero for missing or inconsistent objects. Use `--only assistant,skills,mcp,artifacts,previews,issues` to limit domains (default all), `--batch-size` to set the database page size (default 200), and `--assistant-dir` to point at legacy assistant sidecars (default `AGENTFLOW_ASSISTANT_SESSION_DIR` or `~/.agentflow/assistant`). The command never deletes legacy data.
+
+Rollback: keep the legacy local files and database columns until verification passes in production. To roll back before cleanup, empty the `storage_key` columns (`skill_files`, `mcp_files`, `run_artifact_blobs`, `issue_images`), delete the assistant metadata rows (`assistant_attachment_objects`) written for migrated attachments, and unset `AGENTFLOW_S3_BUCKET` (and `AGENTFLOW_S3_REQUIRED`) so the platform returns to the legacy local/database paths. Do not remove legacy data until acceptance is complete; cleaning up old sidecars and embedded columns is a separate, explicit operation to run only after verification.
 
 ### Docker sandboxes
 

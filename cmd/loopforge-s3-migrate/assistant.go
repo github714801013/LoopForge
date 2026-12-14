@@ -42,10 +42,17 @@ type localAssistantRecord struct {
 	ProjectID string `json:"projectId"`
 }
 
+// assistantAttachmentKey 标识一条助手附件的 (owner, id)，用于避免本地 sidecar 与数据库行重复校验。
+type assistantAttachmentKey struct {
+	owner int64
+	id    string
+}
+
 func migrateAssistant(ctx context.Context, st *repo.Store, assistantDir string, dryRun, verify bool) (migrateReport, error) {
 	var report migrateReport
+	covered := map[assistantAttachmentKey]bool{}
 	owners, err := os.ReadDir(assistantDir)
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return report, fmt.Errorf("读取助手附件目录 %s: %w", assistantDir, err)
 	}
 	for _, entry := range owners {
@@ -58,14 +65,19 @@ func migrateAssistant(ctx context.Context, st *repo.Store, assistantDir string, 
 			continue
 		}
 		dir := filepath.Join(assistantDir, entry.Name(), "attachments")
-		if err := migrateAssistantDir(ctx, st, owner, dir, dryRun, verify, &report); err != nil {
+		if err := migrateAssistantDir(ctx, st, owner, dir, dryRun, verify, &report, covered); err != nil {
+			return report, err
+		}
+	}
+	if verify {
+		if err := verifyAssistantMetadataRows(ctx, st, covered, &report); err != nil {
 			return report, err
 		}
 	}
 	return report, nil
 }
 
-func migrateAssistantDir(ctx context.Context, st *repo.Store, owner int64, dir string, dryRun, verify bool, report *migrateReport) error {
+func migrateAssistantDir(ctx context.Context, st *repo.Store, owner int64, dir string, dryRun, verify bool, report *migrateReport, covered map[assistantAttachmentKey]bool) error {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -90,6 +102,9 @@ func migrateAssistantDir(ctx context.Context, st *repo.Store, owner int64, dir s
 			item, ok := loadLocalAssistantAttachment(path, owner, strings.TrimSuffix(entry.Name(), ".json"), report)
 			if !ok {
 				continue
+			}
+			if verify {
+				covered[assistantAttachmentKey{owner: owner, id: item.id}] = true
 			}
 			migrateLocalAssistantAttachment(ctx, st, item, dryRun, verify, report)
 		case strings.HasSuffix(entry.Name(), ".bin"):
@@ -200,38 +215,64 @@ func verifyLocalAssistantAttachment(ctx context.Context, st *repo.Store, item lo
 		report.skip(item.path, "元数据已软删除，跳过")
 		return
 	}
+	verifyAssistantObject(ctx, item.path, row, objectstore.Current(), report)
+}
+
+// verifyAssistantMetadataRows 校验未被本地 sidecar 覆盖的元数据行（含迁移后新写的 S3 行）。
+func verifyAssistantMetadataRows(ctx context.Context, st *repo.Store, covered map[assistantAttachmentKey]bool, report *migrateReport) error {
+	rows, err := st.ListAssistantAttachmentObjects(ctx)
+	if err != nil {
+		return fmt.Errorf("查询 assistant_attachment_objects: %w", err)
+	}
 	objects := objectstore.Current()
+	for _, row := range rows {
+		if covered[assistantAttachmentKey{owner: row.OwnerUserID, id: row.ID}] {
+			continue
+		}
+		report.Scanned++
+		label := fmt.Sprintf("assistant_attachment_objects:%d/%s", row.OwnerUserID, row.ID)
+		if row.IsDeleted {
+			report.skip(label, "元数据已软删除，跳过")
+			continue
+		}
+		verifyAssistantObject(ctx, label, row, objects, report)
+	}
+	return nil
+}
+
+// verifyAssistantObject 按元数据校验单个对象的大小与 SHA-256；缺少 SHA metadata 时下载计算。
+func verifyAssistantObject(ctx context.Context, label string, row repo.AssistantAttachmentObject, objects objectstore.Store, report *migrateReport) {
 	if objects == nil {
-		report.fail(item.path, "对象存储未配置")
+		report.fail(label, "对象存储未配置")
 		return
 	}
 	if row.StorageKey == "" {
 		report.Missing++
-		report.problem(fmt.Sprintf("missing %s: 元数据没有 storage_key", item.path))
+		report.problem(fmt.Sprintf("missing %s: 元数据没有 storage_key", label))
 		return
 	}
 	object, err := objects.Head(ctx, row.StorageKey)
 	if errors.Is(err, objectstore.ErrNotFound) {
 		report.Missing++
-		report.problem(fmt.Sprintf("missing %s: 对象 %s 不存在", item.path, row.StorageKey))
+		report.problem(fmt.Sprintf("missing %s: 对象 %s 不存在", label, row.StorageKey))
 		return
 	}
 	if err != nil {
-		report.fail(item.path, fmt.Sprintf("Head %s: %v", row.StorageKey, err))
+		report.fail(label, fmt.Sprintf("Head %s: %v", row.StorageKey, err))
 		return
 	}
 	sha := object.SHA256
 	if sha == "" {
 		sha, err = objectSHA256(ctx, objects, row.StorageKey)
 		if err != nil {
-			report.fail(item.path, fmt.Sprintf("下载校验 %s: %v", row.StorageKey, err))
+			report.fail(label, fmt.Sprintf("下载校验 %s: %v", row.StorageKey, err))
 			return
 		}
 	}
 	if object.Size != row.SizeBytes || !strings.EqualFold(sha, row.SHA256) {
 		report.Inconsistent++
 		report.problem(fmt.Sprintf("inconsistent %s: 对象 size=%d sha=%s，元数据 size=%d sha=%s",
-			item.path, object.Size, sha, row.SizeBytes, row.SHA256))
+			label, object.Size, sha, row.SizeBytes, row.SHA256))
 		return
 	}
 	report.Verified++
