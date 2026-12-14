@@ -22,6 +22,7 @@ import (
 	"agentflow/internal/httpapi"
 	"agentflow/internal/managedcli"
 	"agentflow/internal/notification"
+	"agentflow/internal/objectstore"
 	"agentflow/internal/preview"
 	"agentflow/internal/repo"
 	"agentflow/internal/runtime"
@@ -126,6 +127,12 @@ func main() {
 			log.Fatal(err)
 		}
 		return
+	}
+	objectStoreCtx, cancelObjectStore := context.WithTimeout(context.Background(), 5*time.Second)
+	err := objectstore.ConfigureFromEnv(objectStoreCtx)
+	cancelObjectStore()
+	if err != nil {
+		log.Fatal(err)
 	}
 	role, err := resolveRole(*roleFlag)
 	if err != nil {
