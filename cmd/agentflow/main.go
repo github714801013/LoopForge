@@ -440,7 +440,7 @@ func resolveWorkspaceRoot(override string) (string, error) {
 
 func attachPreviewStore(e *engine.Engine, s *repo.Store) {
 	cfg := preview.LoadConfig()
-	e.SetPreview(preview.NewService(s, preview.NewDBStore(s), cfg))
+	e.SetPreview(preview.NewService(s, preview.NewStore(objectstore.Current(), preview.NewDBStore(s)), cfg))
 	if cfg.PublicHost != "" {
 		log.Printf("preview gateway path=/preview/{token}/ public=%s://%s", cfg.PublicScheme, cfg.PublicHost)
 	} else {
