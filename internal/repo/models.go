@@ -172,25 +172,27 @@ func (skillRow) TableName() string { return "skills" }
 // skillFileRow stores one binary skill file. Content lives in a MEDIUMBLOB
 // column so binary payloads never bloat the skills payload JSON.
 type skillFileRow struct {
-	SkillID  string     `gorm:"column:skill_id;primaryKey;size:64"`
-	Path     string     `gorm:"column:path;primaryKey;size:512"`
-	Content  []byte     `gorm:"column:content;type:mediumblob"`
-	Size     int64      `gorm:"column:size"`
-	SHA256   string     `gorm:"column:sha256;size:64"`
-	UnixMode uint32     `gorm:"column:unix_mode"`
-	Updated  *time.Time `gorm:"column:updated_at"`
+	SkillID    string     `gorm:"column:skill_id;primaryKey;size:64"`
+	Path       string     `gorm:"column:path;primaryKey;size:512"`
+	Content    []byte     `gorm:"column:content;type:mediumblob"`
+	Size       int64      `gorm:"column:size"`
+	SHA256     string     `gorm:"column:sha256;size:64"`
+	UnixMode   uint32     `gorm:"column:unix_mode"`
+	StorageKey string     `gorm:"column:storage_key;size:512"`
+	Updated    *time.Time `gorm:"column:updated_at"`
 }
 
 func (skillFileRow) TableName() string { return "skill_files" }
 
 type mcpFileRow struct {
-	MCPID    string     `gorm:"column:mcp_id;primaryKey;size:64"`
-	Path     string     `gorm:"column:path;primaryKey;size:512"`
-	Content  []byte     `gorm:"column:content;type:mediumblob"`
-	Size     int64      `gorm:"column:size"`
-	SHA256   string     `gorm:"column:sha256;size:64"`
-	UnixMode uint32     `gorm:"column:unix_mode"`
-	Updated  *time.Time `gorm:"column:updated_at"`
+	MCPID      string     `gorm:"column:mcp_id;primaryKey;size:64"`
+	Path       string     `gorm:"column:path;primaryKey;size:512"`
+	Content    []byte     `gorm:"column:content;type:mediumblob"`
+	Size       int64      `gorm:"column:size"`
+	SHA256     string     `gorm:"column:sha256;size:64"`
+	UnixMode   uint32     `gorm:"column:unix_mode"`
+	StorageKey string     `gorm:"column:storage_key;size:512"`
+	Updated    *time.Time `gorm:"column:updated_at"`
 }
 
 func (mcpFileRow) TableName() string { return "mcp_files" }
@@ -659,6 +661,35 @@ type assistantTaskRow struct {
 
 func (assistantTaskRow) TableName() string { return "assistant_tasks" }
 
+type assistantAttachmentObjectRow struct {
+	OwnerUserID int64      `gorm:"column:owner_user_id;primaryKey;index:idx_assistant_attachment_deleted,priority:2"`
+	ID          string     `gorm:"column:id;primaryKey;size:32"`
+	ProjectID   string     `gorm:"column:project_id;size:64"`
+	Name        string     `gorm:"column:name;size:240"`
+	MimeType    string     `gorm:"column:mime_type;size:255"`
+	SizeBytes   int64      `gorm:"column:size_bytes"`
+	SHA256      string     `gorm:"column:sha256;size:64"`
+	StorageKey  string     `gorm:"column:storage_key;size:512"`
+	CreateTime  time.Time  `gorm:"column:create_time;not null"`
+	CreateBy    string     `gorm:"column:create_by;size:50"`
+	UpdateTime  *time.Time `gorm:"column:update_time"`
+	UpdateBy    string     `gorm:"column:update_by;size:50"`
+	IsDeleted   int        `gorm:"column:is_deleted;not null;default:0;index:idx_assistant_attachment_deleted,priority:1"`
+}
+
+func (assistantAttachmentObjectRow) TableName() string { return "assistant_attachment_objects" }
+
+type assistantAttachmentGCRow struct {
+	OwnerUserID   int64     `gorm:"column:owner_user_id;primaryKey"`
+	AttachmentID  string    `gorm:"column:attachment_id;primaryKey;size:32"`
+	Attempts      int       `gorm:"column:attempts;not null;default:0"`
+	NextAttemptAt time.Time `gorm:"column:next_attempt_at;not null;index:idx_assistant_attachment_gc_due"`
+	LastError     string    `gorm:"column:last_error;size:255;not null;default:''"`
+	CreateTime    time.Time `gorm:"column:create_time;not null"`
+}
+
+func (assistantAttachmentGCRow) TableName() string { return "assistant_attachment_gc" }
+
 type engineInstanceRow struct {
 	InstanceID    string    `gorm:"column:instance_id;primaryKey;size:255"`
 	Role          string    `gorm:"column:role;size:32"`
@@ -805,7 +836,7 @@ func allModels() []any {
 		runPreviewRow{}, previewSessionRow{}, previewBlobRow{}, WorkspaceCheckpoint{}, workspaceCheckpointChunk{},
 		mrDeliveryStateRow{}, definitionRevisionRow{},
 		runnerRow{}, runnerTaskRow{}, runnerTaskEventRow{}, userRunnerPrefRow{}, userProjectRunnerPrefRow{}, platformRunnerSettingsRow{},
-		assistantSessionRow{}, assistantTaskRow{}, assistantGenerationRow{}, assistantSessionReadRow{}, assistantPreferenceRow{}, assistantDiagnosticsRow{},
+		assistantSessionRow{}, assistantTaskRow{}, assistantAttachmentObjectRow{}, assistantAttachmentGCRow{}, assistantGenerationRow{}, assistantSessionReadRow{}, assistantPreferenceRow{}, assistantDiagnosticsRow{},
 		chatRoomRow{}, chatMessageRow{},
 		requirementSpaceRow{}, spaceMemberRow{}, spaceArtifactRow{}, spaceArtifactRevisionRow{}, spaceThreadRow{},
 		engineInstanceRow{},

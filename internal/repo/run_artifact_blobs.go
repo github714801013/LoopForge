@@ -17,10 +17,11 @@ import (
 const artifactBlobChunkBytes = 4 << 20
 
 type runArtifactBlobRow struct {
-	RunID  string `gorm:"primaryKey;size:64"`
-	ID     string `gorm:"primaryKey;size:64"`
-	Size   int64
-	Digest string `gorm:"size:64"`
+	RunID      string `gorm:"primaryKey;size:64"`
+	ID         string `gorm:"primaryKey;size:64"`
+	Size       int64
+	Digest     string `gorm:"size:64"`
+	StorageKey string `gorm:"column:storage_key;size:512"`
 }
 
 func (runArtifactBlobRow) TableName() string { return "run_artifact_blobs" }

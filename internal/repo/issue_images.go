@@ -8,10 +8,13 @@ import (
 )
 
 type IssueImage struct {
-	ID        string `gorm:"primaryKey;size:32" json:"id"`
-	Name      string `gorm:"size:255" json:"name"`
-	MediaType string `gorm:"size:32" json:"-"`
-	Data      []byte `gorm:"type:mediumblob" json:"-"`
+	ID         string `gorm:"primaryKey;size:32" json:"id"`
+	Name       string `gorm:"size:255" json:"name"`
+	MediaType  string `gorm:"size:32" json:"-"`
+	Data       []byte `gorm:"type:mediumblob" json:"-"`
+	StorageKey string `gorm:"column:storage_key;size:512" json:"-"`
+	SizeBytes  int64  `gorm:"column:size_bytes" json:"-"`
+	SHA256     string `gorm:"column:sha256;size:64" json:"-"`
 }
 
 type issueImageRow struct {
