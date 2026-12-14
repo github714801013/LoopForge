@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"agentflow/internal/attachmentstore"
 	"agentflow/internal/domain"
 )
 
@@ -35,9 +36,15 @@ func attachmentSweepQueueDir() string {
 }
 
 // queueConversationAttachments queues the files the messages of a deleted
-// conversation listed. Each lives in the attachment directory of whoever
-// posted it: the message author, else the conversation owner.
+// conversation listed. With object storage configured the shared database
+// queue is the primary path; the local marker directory stays for deployments
+// that still store attachments on local disk. Each file belongs to its message
+// author, else to the conversation owner.
 func (h *assistantHandlers) queueConversationAttachments(conv domain.AssistantSession) {
+	if attachmentstore.Enabled() {
+		h.queueConversationAttachmentObjects(conv)
+		return
+	}
 	queued := 0
 	for _, m := range conv.Messages {
 		owner := m.AuthorID
@@ -85,22 +92,24 @@ func parseQueuedAttachment(name string) (queuedAttachment, bool) {
 	return queuedAttachment{marker: name, owner: owner, id: id}, true
 }
 
-// sweepQueuedAttachments works through the queue in batches and returns how
-// many files it removed. A batch whose reference check fails stays queued for
-// the next sweep.
+// sweepQueuedAttachments works through the shared database queue first, then
+// the local marker directory left by earlier deployments, and returns how many
+// files it removed. A batch whose reference check fails stays queued for the
+// next sweep.
 func (h *assistantHandlers) sweepQueuedAttachments() int {
+	removed := h.sweepQueuedAttachmentObjects()
 	root, err := os.OpenRoot(attachmentSweepQueueDir())
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			log.Printf("attachment sweep: %v", err)
 		}
-		return 0
+		return removed
 	}
 	defer root.Close()
 	entries, err := os.ReadDir(attachmentSweepQueueDir())
 	if err != nil {
 		log.Printf("attachment sweep: %v", err)
-		return 0
+		return removed
 	}
 	var queue []queuedAttachment
 	for _, entry := range entries {
@@ -110,7 +119,7 @@ func (h *assistantHandlers) sweepQueuedAttachments() int {
 			_ = root.RemoveAll(entry.Name())
 		}
 	}
-	removed := 0
+	localRemoved := 0
 	for start := 0; start < len(queue); start += attachmentSweepBatch {
 		batch := queue[start:min(start+attachmentSweepBatch, len(queue))]
 		ids := make([]string, len(batch))
@@ -128,16 +137,16 @@ func (h *assistantHandlers) sweepQueuedAttachments() int {
 		}
 		if err != nil {
 			log.Printf("attachment sweep: %v; %d files stay queued", err, len(queue)-start)
-			return removed
+			return removed + localRemoved
 		}
 		for _, q := range batch {
 			if !inUse[q.id] && removeWorkbenchAttachment(q.owner, q.id) {
-				removed++
+				localRemoved++
 			}
 			_ = root.Remove(q.marker)
 		}
 	}
-	return removed
+	return removed + localRemoved
 }
 
 // startAttachmentSweeper sweeps shortly after deletions queue files, waiting
