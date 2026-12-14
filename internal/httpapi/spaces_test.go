@@ -329,3 +329,57 @@ func TestConversationMessageAttachments(t *testing.T) {
 		t.Fatalf("attachment outside the space must not be served: %d", got.Code)
 	}
 }
+
+func TestConversationMessageAttachmentsInObjectStorage(t *testing.T) {
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "space-test-session-secret")
+	t.Setenv("AGENTFLOW_ASSISTANT_SESSION_DIR", t.TempDir())
+	root := t.TempDir()
+	s, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	enableS3WorkbenchAttachments(t, s)
+	h := New(s, engine.New(s, runtime.NewManager(filepath.Join(root, "workspaces"))), tracker.NewService(), "", "")
+	owner, _ := s.User(1)
+	space := requestJSONAuthed[spaceView](t, h, owner, http.MethodPost, "/api/spaces", map[string]any{"projectId": "platform", "title": "S3 截图讨论"}, http.StatusCreated)
+	base := "/api/spaces/" + space.ID
+
+	var picture bytes.Buffer
+	png.Encode(&picture, image.NewRGBA(image.Rect(0, 0, 2, 2)))
+	var form bytes.Buffer
+	w := multipart.NewWriter(&form)
+	w.WriteField("projectId", "platform")
+	f, _ := w.CreateFormFile("file", "screen.png")
+	f.Write(picture.Bytes())
+	w.Close()
+	up := httptest.NewRequest(http.MethodPost, "/api/assistant/attachments", &form)
+	up.Header.Set("Content-Type", w.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, authedRequest(t, up, owner))
+	var attachment domain.AssistantAttachment
+	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &attachment) != nil {
+		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, path, err := loadWorkbenchAttachment(owner.ID, attachment.ID); err != nil || path != "" {
+		t.Fatalf("space attachment is not object-backed: path=%q err=%v", path, err)
+	}
+
+	posted := requestJSONAuthed[struct {
+		Message domain.ChatMessage `json:"message"`
+	}](t, h, owner, http.MethodPost, base+"/messages", map[string]any{"body": "", "attachments": []map[string]string{{"id": attachment.ID}}}, http.StatusCreated)
+	if len(posted.Message.Attachments) != 1 || posted.Message.Attachments[0].Name != "screen.png" || posted.Message.Attachments[0].MimeType != "image/png" {
+		t.Fatalf("message attachments: %+v", posted.Message)
+	}
+	foreign, err := saveWorkbenchImage(owner.ID, "foreign.png", "image/png", picture.Bytes(), "another-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestJSONAuthed[map[string]any](t, h, owner, http.MethodPost, base+"/messages", map[string]any{"body": "x", "attachments": []map[string]string{{"id": foreign.ID}}}, http.StatusBadRequest)
+
+	got := httptest.NewRecorder()
+	h.ServeHTTP(got, authedRequest(t, httptest.NewRequest(http.MethodGet, base+"/attachments/"+attachment.ID, nil), owner))
+	if got.Code != http.StatusOK || got.Header().Get("Content-Type") != "image/png" || !strings.HasPrefix(got.Header().Get("Content-Disposition"), "inline") || !bytes.Equal(got.Body.Bytes(), picture.Bytes()) {
+		t.Fatalf("download: %d %v", got.Code, got.Header())
+	}
+}
