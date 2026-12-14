@@ -38,8 +38,8 @@ func (r *migrateReport) problem(message string) {
 func (r migrateReport) summary(dryRun, verify bool) string {
 	switch {
 	case verify:
-		return fmt.Sprintf("assistant verify: scanned=%d verified=%d unmigrated=%d missing=%d inconsistent=%d failed=%d\n",
-			r.Scanned, r.Verified, r.Unmigrated, r.Missing, r.Inconsistent, r.Failed)
+		return fmt.Sprintf("assistant verify: scanned=%d verified=%d unmigrated=%d missing=%d inconsistent=%d skipped=%d failed=%d\n",
+			r.Scanned, r.Verified, r.Unmigrated, r.Missing, r.Inconsistent, r.Skipped, r.Failed)
 	case dryRun:
 		return fmt.Sprintf("assistant dry-run: scanned=%d planned=%d skipped=%d\n",
 			r.Scanned, r.Planned, r.Skipped)

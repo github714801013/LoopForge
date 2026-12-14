@@ -248,6 +248,69 @@ func TestMigrateAssistantIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestMigrateAssistantSkipsSoftDeletedMetadata(t *testing.T) {
+	f := newMigrateFixture(t)
+	ctx := context.Background()
+	id := attachmentID("a")
+	data := []byte("deleted attachment")
+	f.writeAttachment(t, testOwner, id, "note.txt", "text/plain", "", data)
+	if err := f.store.PutAssistantAttachmentObject(ctx, repo.AssistantAttachmentObject{
+		OwnerUserID: testOwner,
+		ID:          id,
+		Name:        "note.txt",
+		MimeType:    "text/plain",
+		SizeBytes:   int64(len(data)),
+		SHA256:      bodySHA(data),
+		StorageKey:  attachmentKey(testOwner, id),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.SoftDeleteAssistantAttachmentObject(ctx, testOwner, id); err != nil {
+		t.Fatal(err)
+	}
+
+	counted := &countingStore{Store: f.objects}
+	objectstore.Configure(objectstore.Settings{Store: counted})
+	report, err := migrate(ctx, f.store, f.dir, false, false)
+	if err != nil {
+		t.Fatalf("软删元数据不应导致迁移失败: %v", err)
+	}
+	if report.Scanned != 1 || report.Skipped != 1 || report.Migrated != 0 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	if counted.writes != 0 {
+		t.Fatalf("不应重新上传对象，写入 %d 次", counted.writes)
+	}
+	row, found, err := f.store.AssistantAttachmentObjectIncludingDeleted(ctx, testOwner, id)
+	if err != nil || !found {
+		t.Fatalf("元数据行丢失: found=%v err=%v", found, err)
+	}
+	if !row.IsDeleted {
+		t.Fatalf("元数据行被复活: %+v", row)
+	}
+	if row.SHA256 != bodySHA(data) || row.Name != "note.txt" {
+		t.Fatalf("元数据行被改写: %+v", row)
+	}
+	if _, err := f.objects.Head(ctx, attachmentKey(testOwner, id)); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("对象不应存在: %v", err)
+	}
+
+	// verify 同样把软删行视为已删除的源数据，不计 unmigrated/missing。
+	report, err = migrate(ctx, f.store, f.dir, false, true)
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if report.Unmigrated != 0 || report.Missing != 0 || report.Inconsistent != 0 || report.Verified != 0 {
+		t.Fatalf("verify report=%+v", report)
+	}
+	if report.Skipped != 1 {
+		t.Fatalf("verify 应把软删行计为 skipped: %+v", report)
+	}
+	if counted.writes != 0 {
+		t.Fatalf("verify 不应写对象，写入 %d 次", counted.writes)
+	}
+}
+
 func TestMigrateAssistantSkipsInvalidSources(t *testing.T) {
 	f := newMigrateFixture(t)
 	ctx := context.Background()

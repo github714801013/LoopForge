@@ -162,9 +162,13 @@ func migrateLocalAssistantAttachment(ctx context.Context, st *repo.Store, item l
 }
 
 func applyLocalAssistantAttachment(ctx context.Context, st *repo.Store, item localAssistantAttachment, report *migrateReport) {
-	row, found, err := st.AssistantAttachmentObject(ctx, item.owner, item.id)
+	row, found, err := st.AssistantAttachmentObjectIncludingDeleted(ctx, item.owner, item.id)
 	if err != nil {
 		report.fail(item.path, fmt.Sprintf("查询元数据: %v", err))
+		return
+	}
+	if found && row.IsDeleted {
+		report.skip(item.path, "元数据已软删除，跳过")
 		return
 	}
 	if found {
@@ -183,13 +187,17 @@ func applyLocalAssistantAttachment(ctx context.Context, st *repo.Store, item loc
 }
 
 func verifyLocalAssistantAttachment(ctx context.Context, st *repo.Store, item localAssistantAttachment, report *migrateReport) {
-	row, found, err := st.AssistantAttachmentObject(ctx, item.owner, item.id)
+	row, found, err := st.AssistantAttachmentObjectIncludingDeleted(ctx, item.owner, item.id)
 	if err != nil {
 		report.fail(item.path, fmt.Sprintf("查询元数据: %v", err))
 		return
 	}
 	if !found {
 		report.Unmigrated++
+		return
+	}
+	if row.IsDeleted {
+		report.skip(item.path, "元数据已软删除，跳过")
 		return
 	}
 	objects := objectstore.Current()
