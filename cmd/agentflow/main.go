@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"agentflow/internal/attachmentstore"
 	"agentflow/internal/config"
 	"agentflow/internal/credcrypt"
 	"agentflow/internal/engine"
@@ -149,6 +150,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	attachmentstore.Configure(s)
 	keyring, err := credcrypt.FromEnv()
 	if err != nil {
 		log.Fatal(err)
