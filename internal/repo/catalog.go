@@ -157,12 +157,18 @@ func (r *CatalogRepo) DeleteSkill(id string) error {
 	if _, ok := r.Skill(id); !ok {
 		return fmt.Errorf("skill not found")
 	}
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	keys := skillFileStorageKeys(r.DB, id)
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("skill_id = ?", id).Delete(&skillFileRow{}).Error; err != nil {
 			return err
 		}
 		return tx.Table("skills").Where("id = ?", id).Delete(nil).Error
 	})
+	if err != nil {
+		return err
+	}
+	deleteStorageKeys(keys)
+	return nil
 }
 
 func (r *CatalogRepo) MCPServers() []domain.MCPServerDefinition {
@@ -282,12 +288,18 @@ func (r *CatalogRepo) DeleteMCPServer(id string) error {
 	if _, ok := r.MCPServer(id); !ok {
 		return fmt.Errorf("MCP not found")
 	}
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	keys := mcpFileStorageKeys(r.DB, id)
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("mcp_id = ?", id).Delete(&mcpFileRow{}).Error; err != nil {
 			return err
 		}
 		return tx.Table("mcp_servers").Where("id = ?", id).Delete(nil).Error
 	})
+	if err != nil {
+		return err
+	}
+	deleteStorageKeys(keys)
+	return nil
 }
 
 func (r *CatalogRepo) DeleteAgent(id string) error {
