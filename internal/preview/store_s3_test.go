@@ -57,6 +57,15 @@ func (s *s3OpenErrorStore) Open(context.Context, string) (objectstore.Reader, er
 	return nil, s.err
 }
 
+func TestNewStoreSelectsS3StoreWhenConfigured(t *testing.T) {
+	objects := objectstore.NewMemoryStore()
+	legacy := &s3LegacyStub{blobs: map[string][]byte{}}
+	store := NewStore(objects, legacy)
+	if _, ok := store.(*S3Store); !ok {
+		t.Fatalf("store type=%T; want *S3Store", store)
+	}
+}
+
 func TestS3StoreRoundTrip(t *testing.T) {
 	objectstore.Configure(objectstore.Settings{Prefix: "loopforge/"})
 	t.Cleanup(func() { objectstore.Configure(objectstore.Settings{}) })

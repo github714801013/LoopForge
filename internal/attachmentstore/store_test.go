@@ -106,6 +106,20 @@ func TestSaveOpenAndRemoveAssistantAttachment(t *testing.T) {
 	}
 }
 
+func TestSaveRemovesOrphanObjectWhenMetadataStoreDisabled(t *testing.T) {
+	_, objects, user := attachmentTestStore(t)
+	ctx := context.Background()
+	id := strings.Repeat("d", 32)
+	Configure(nil)
+	if _, err := Save(ctx, user.ID, id, "note.txt", "text/plain", "", []byte("body")); err == nil {
+		t.Fatal("Save should fail without metadata store")
+	}
+	key := "assistant/" + strconv.FormatInt(user.ID, 10) + "/" + id + "/content"
+	if _, err := objects.Head(ctx, key); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("orphan object still present: %v", err)
+	}
+}
+
 func TestOpenAssistantAttachmentWithoutObjectFails(t *testing.T) {
 	_, objects, user := attachmentTestStore(t)
 	ctx := context.Background()

@@ -31,10 +31,12 @@ func NewStore(objects objectstore.Store, legacy Store) Store {
 	return NewS3Store(objects, legacy)
 }
 
+// NewS3Store 使用给定对象存储与 legacy 回退构造预览存储。
 func NewS3Store(objects objectstore.Store, legacy Store) *S3Store {
 	return &S3Store{objects: objects, legacy: legacy}
 }
 
+// Put 校验长度与 SHA-256 后写入按内容寻址的预览对象。
 func (s *S3Store) Put(ctx context.Context, key string, src io.Reader, size int64, sha256Hex string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -67,6 +69,7 @@ func (s *S3Store) Put(ctx context.Context, key string, src io.Reader, size int64
 	return err
 }
 
+// Open 优先读取对象存储，仅在对象不存在时回退 legacy 存储。
 func (s *S3Store) Open(ctx context.Context, key string) (io.ReadSeekCloser, Object, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, Object{}, err
@@ -91,6 +94,7 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadSeekCloser, Obje
 	return s.legacy.Open(ctx, key)
 }
 
+// Delete 同时删除对象存储与 legacy 中的预览正文。
 func (s *S3Store) Delete(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err

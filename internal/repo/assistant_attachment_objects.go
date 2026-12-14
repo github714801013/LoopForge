@@ -40,6 +40,7 @@ type AssistantAttachmentGC struct {
 
 const assistantAttachmentGCRetryBase = time.Minute
 
+// PutAssistantAttachmentObject 写入或刷新附件元数据行。
 func (r *AssistantRepo) PutAssistantAttachmentObject(ctx context.Context, object AssistantAttachmentObject) error {
 	now := time.Now().UTC()
 	createBy := strconv.FormatInt(object.OwnerUserID, 10)
@@ -98,10 +99,12 @@ func (r *AssistantRepo) assistantAttachmentObject(ctx context.Context, ownerUser
 	return row.object(), true, nil
 }
 
+// SoftDeleteAssistantAttachmentObject 将元数据行标记为软删除。
 func (r *AssistantRepo) SoftDeleteAssistantAttachmentObject(ctx context.Context, ownerUserID int64, id string) error {
 	return r.setAssistantAttachmentDeleted(ctx, ownerUserID, id, 1)
 }
 
+// RestoreAssistantAttachmentObject 取消元数据行的软删除标记。
 func (r *AssistantRepo) RestoreAssistantAttachmentObject(ctx context.Context, ownerUserID int64, id string) error {
 	return r.setAssistantAttachmentDeleted(ctx, ownerUserID, id, 0)
 }
@@ -112,6 +115,7 @@ func (r *AssistantRepo) setAssistantAttachmentDeleted(ctx context.Context, owner
 		Updates(map[string]any{"is_deleted": deleted, "update_time": time.Now().UTC(), "update_by": "system"}).Error
 }
 
+// DeleteAssistantAttachmentObject 物理删除附件元数据行。
 func (r *AssistantRepo) DeleteAssistantAttachmentObject(ctx context.Context, ownerUserID int64, id string) error {
 	return r.DB.WithContext(ctx).
 		Where("owner_user_id = ? AND id = ?", ownerUserID, id).
@@ -135,6 +139,7 @@ func (r *AssistantRepo) EnqueueAssistantAttachmentGC(ctx context.Context, ownerU
 	})
 }
 
+// DueAssistantAttachmentGC 按到期时间升序返回待处理的回收队列项。
 func (r *AssistantRepo) DueAssistantAttachmentGC(ctx context.Context, now time.Time, limit int) ([]AssistantAttachmentGC, error) {
 	query := r.DB.WithContext(ctx).
 		Where("next_attempt_at <= ?", now.UTC()).
@@ -155,6 +160,7 @@ func (r *AssistantRepo) DueAssistantAttachmentGC(ctx context.Context, now time.T
 	return items, nil
 }
 
+// DeleteAssistantAttachmentGC 删除已完成的回收队列项。
 func (r *AssistantRepo) DeleteAssistantAttachmentGC(ctx context.Context, ownerUserID int64, attachmentID string) error {
 	return r.DB.WithContext(ctx).
 		Where("owner_user_id = ? AND attachment_id = ?", ownerUserID, attachmentID).

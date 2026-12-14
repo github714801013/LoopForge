@@ -21,12 +21,15 @@ type memoryObject struct {
 	object Object
 }
 
+// NewMemoryStore 创建空的线程安全内存存储。
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{objects: map[string]memoryObject{}}
 }
 
+// Ping 恒返回 nil，内存存储无需连通性检查。
 func (m *MemoryStore) Ping(context.Context) error { return nil }
 
+// Put 校验声明长度并保存对象及其 SHA-256。
 func (m *MemoryStore) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) (Object, error) {
 	if size < 0 {
 		return Object{}, fmt.Errorf("objectstore: put %q: negative size %d", key, size)
@@ -57,6 +60,7 @@ func (m *MemoryStore) Put(ctx context.Context, key string, r io.Reader, size int
 	return object, nil
 }
 
+// Open 返回可定位读取器；对象缺失时返回 ErrNotFound。
 func (m *MemoryStore) Open(ctx context.Context, key string) (Reader, error) {
 	m.mu.RLock()
 	stored, ok := m.objects[key]
@@ -67,6 +71,7 @@ func (m *MemoryStore) Open(ctx context.Context, key string) (Reader, error) {
 	return &memoryReader{data: stored.data, object: stored.object}, nil
 }
 
+// Head 返回对象元数据；对象缺失时返回 ErrNotFound。
 func (m *MemoryStore) Head(ctx context.Context, key string) (Object, error) {
 	m.mu.RLock()
 	stored, ok := m.objects[key]
@@ -77,6 +82,7 @@ func (m *MemoryStore) Head(ctx context.Context, key string) (Object, error) {
 	return stored.object, nil
 }
 
+// Delete 删除对象；对象不存在也视为成功。
 func (m *MemoryStore) Delete(ctx context.Context, key string) error {
 	m.mu.Lock()
 	delete(m.objects, key)

@@ -57,6 +57,7 @@ func newS3Store(ctx context.Context, opts s3Options) (*S3Store, error) {
 	return &S3Store{bucket: opts.Bucket, client: client, usePathStyle: opts.UsePathStyle}, nil
 }
 
+// Ping 通过 HeadBucket 检查 bucket 可达性。
 func (s *S3Store) Ping(ctx context.Context) error {
 	if _, err := s.client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(s.bucket)}); err != nil {
 		return fmt.Errorf("objectstore: head bucket %q: %w", s.bucket, err)
@@ -64,6 +65,7 @@ func (s *S3Store) Ping(ctx context.Context) error {
 	return nil
 }
 
+// Put 校验声明长度、计算 SHA-256 并上传对象。
 func (s *S3Store) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) (Object, error) {
 	if size < 0 {
 		return Object{}, fmt.Errorf("objectstore: put %q: negative size %d", key, size)
@@ -104,6 +106,7 @@ func (s *S3Store) Put(ctx context.Context, key string, r io.Reader, size int64, 
 	return object, nil
 }
 
+// Head 读取对象元数据；对象缺失时返回 ErrNotFound。
 func (s *S3Store) Head(ctx context.Context, key string) (Object, error) {
 	out, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(s.bucket),
@@ -132,6 +135,7 @@ func (s *S3Store) Head(ctx context.Context, key string) (Object, error) {
 	return object, nil
 }
 
+// Open 惰性创建基于 Range GET 的读取器，避免读取整个对象。
 func (s *S3Store) Open(ctx context.Context, key string) (Reader, error) {
 	object, err := s.Head(ctx, key)
 	if err != nil {
@@ -140,6 +144,7 @@ func (s *S3Store) Open(ctx context.Context, key string) (Reader, error) {
 	return &s3Reader{ctx: ctx, client: s.client, bucket: s.bucket, key: key, object: object}, nil
 }
 
+// Delete 删除对象；对象不存在也视为成功。
 func (s *S3Store) Delete(ctx context.Context, key string) error {
 	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(s.bucket),
