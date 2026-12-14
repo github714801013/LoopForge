@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"agentflow/internal/repo"
 )
 
 // migrateReport 汇总一次扫描/迁移/校验的结果。
 type migrateReport struct {
+	name         string
 	Scanned      int
 	Planned      int
 	Migrated     int
@@ -19,6 +21,7 @@ type migrateReport struct {
 	Missing      int
 	Inconsistent int
 	problems     []string
+	domains      []migrateReport
 }
 
 func (r *migrateReport) skip(path, reason string) {
@@ -36,37 +39,42 @@ func (r *migrateReport) problem(message string) {
 }
 
 func (r migrateReport) summary(dryRun, verify bool) string {
+	var b strings.Builder
+	if len(r.domains) == 0 {
+		b.WriteString(r.line(dryRun, verify))
+		return b.String()
+	}
+	for _, domain := range r.domains {
+		b.WriteString(domain.line(dryRun, verify))
+	}
+	return b.String()
+}
+
+func (r migrateReport) line(dryRun, verify bool) string {
+	name := r.name
+	if name == "" {
+		name = "assistant"
+	}
 	switch {
 	case verify:
-		return fmt.Sprintf("assistant verify: scanned=%d verified=%d unmigrated=%d missing=%d inconsistent=%d skipped=%d failed=%d\n",
-			r.Scanned, r.Verified, r.Unmigrated, r.Missing, r.Inconsistent, r.Skipped, r.Failed)
+		return fmt.Sprintf("%s verify: scanned=%d verified=%d unmigrated=%d missing=%d inconsistent=%d skipped=%d failed=%d\n",
+			name, r.Scanned, r.Verified, r.Unmigrated, r.Missing, r.Inconsistent, r.Skipped, r.Failed)
 	case dryRun:
-		return fmt.Sprintf("assistant dry-run: scanned=%d planned=%d skipped=%d\n",
-			r.Scanned, r.Planned, r.Skipped)
+		return fmt.Sprintf("%s dry-run: scanned=%d planned=%d skipped=%d\n",
+			name, r.Scanned, r.Planned, r.Skipped)
 	default:
-		return fmt.Sprintf("assistant migrate: scanned=%d migrated=%d skipped=%d failed=%d\n",
-			r.Scanned, r.Migrated, r.Skipped, r.Failed)
+		return fmt.Sprintf("%s migrate: scanned=%d migrated=%d skipped=%d failed=%d\n",
+			name, r.Scanned, r.Migrated, r.Skipped, r.Failed)
 	}
 }
 
-// migrate 执行历史附件迁移；单条失败不中断，最终以汇总错误返回。
+// migrate 保留 ticket 09 的助手迁移入口（测试使用），只处理 assistant。
 func migrate(ctx context.Context, st *repo.Store, assistantDir string, dryRun, verify bool) (migrateReport, error) {
-	if verify {
-		// --verify 只读且优先于 --dry-run。
-		dryRun = false
-	}
-	report, err := migrateAssistant(ctx, st, assistantDir, dryRun, verify)
-	if err != nil {
-		return report, err
-	}
-	switch {
-	case verify:
-		if report.Failed > 0 || report.Missing > 0 || report.Inconsistent > 0 {
-			return report, fmt.Errorf("assistant verify: %d failed, %d missing, %d inconsistent",
-				report.Failed, report.Missing, report.Inconsistent)
-		}
-	case report.Failed > 0:
-		return report, fmt.Errorf("assistant migration: %d attachment(s) failed", report.Failed)
-	}
-	return report, nil
+	return migrateSelected(ctx, st, migrateOptions{
+		AssistantDir: assistantDir,
+		DryRun:       dryRun,
+		Verify:       verify,
+		BatchSize:    200,
+		Only:         map[string]bool{"assistant": true},
+	})
 }

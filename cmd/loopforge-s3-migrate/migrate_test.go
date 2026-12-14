@@ -464,15 +464,695 @@ func TestVerifyAssistantHashesPayloadWhenObjectMetadataIsMissing(t *testing.T) {
 	}
 }
 
-func TestValidateOnlyAcceptsAssistantAndRejectsOtherDomains(t *testing.T) {
-	for _, raw := range []string{"", "assistant", " assistant "} {
-		if err := validateOnly(raw); err != nil {
-			t.Fatalf("validateOnly(%q)=%v", raw, err)
+func TestParseOnlySelectsDomains(t *testing.T) {
+	all := []string{"assistant", "skills", "mcp", "artifacts", "previews", "issues"}
+	selected, err := parseOnly("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(selected) != len(all) {
+		t.Fatalf("默认应选中全部领域: %v", selected)
+	}
+	for _, domain := range all {
+		if !selected[domain] {
+			t.Fatalf("默认缺少领域 %s: %v", domain, selected)
 		}
 	}
-	for _, raw := range []string{"skills", "assistant,previews", "unknown"} {
-		if err := validateOnly(raw); err == nil || !strings.Contains(err.Error(), "not implemented") {
-			t.Fatalf("validateOnly(%q) 应报告未实现: %v", raw, err)
+
+	selected, err = parseOnly(" Skills , MCP ,artifacts ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(selected) != 3 || !selected["skills"] || !selected["mcp"] || !selected["artifacts"] {
+		t.Fatalf("--only 解析结果错误: %v", selected)
+	}
+	if selected["assistant"] || selected["issues"] {
+		t.Fatalf("未选中的领域不应出现: %v", selected)
+	}
+
+	for _, raw := range []string{"unknown", "skills,unknown", "skills,", ",assistant"} {
+		if _, err := parseOnly(raw); err == nil {
+			t.Fatalf("parseOnly(%q) 应报错", raw)
 		}
 	}
+}
+
+func TestMigrateOnlySkillsLeavesOtherDomainsUntouched(t *testing.T) {
+	st, _ := newBlobFixture(t)
+	ctx := context.Background()
+	skill := []byte("echo hi")
+	mcp := []byte("module.exports = {}")
+	insertSkillFile(t, st, "skill-1", "bin/a.sh", skill, bodySHA(skill), "")
+	insertMCPFile(t, st, "mcp-1", "index.js", mcp, bodySHA(mcp), "")
+
+	report, err := migrateSelected(ctx, st, migrateOptions{
+		// 不存在的助手目录：只选 skills 时不得读取目录。
+		AssistantDir: filepath.Join(t.TempDir(), "missing"),
+		BatchSize:    200,
+		Only:         map[string]bool{"skills": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Scanned != 1 || report.Migrated != 1 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	if len(report.domains) != 1 || report.domains[0].name != "skills" {
+		t.Fatalf("只应执行 skills: %+v", report.domains)
+	}
+	if row := readSkillRow(t, st, "skill-1", "bin/a.sh"); row.StorageKey == "" {
+		t.Fatal("skills 未回填 storage_key")
+	}
+	if row := readMCPRow(t, st, "mcp-1", "index.js"); row.StorageKey != "" {
+		t.Fatalf("未选中的 mcp 被修改: %+v", row)
+	}
+}
+
+func TestMigrateDefaultRunsDomainsInFixedOrder(t *testing.T) {
+	st, _ := newBlobFixture(t)
+	selected, err := parseOnly("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		AssistantDir: t.TempDir(),
+		BatchSize:    200,
+		Only:         selected,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"assistant", "skills", "mcp", "artifacts", "previews", "issues"}
+	if len(report.domains) != len(want) {
+		t.Fatalf("domains=%+v", report.domains)
+	}
+	for i, domain := range want {
+		if report.domains[i].name != domain {
+			t.Fatalf("第 %d 个领域应为 %s，实际 %s", i, domain, report.domains[i].name)
+		}
+	}
+}
+
+func TestMigrateSkillsUploadsAndBackfills(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	content := []byte("#!/bin/sh\necho hi\n")
+	insertSkillFile(t, st, "skill-1", "bin/tool.sh", content, bodySHA(content), "")
+
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		BatchSize: 200,
+		Only:      map[string]bool{"skills": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Scanned != 1 || report.Migrated != 1 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	key := "skills/skill-1/bin/tool.sh"
+	if got := readObject(t, objects, key); !bytes.Equal(got, content) {
+		t.Fatalf("对象内容=%q", got)
+	}
+	row := readSkillRow(t, st, "skill-1", "bin/tool.sh")
+	if row.StorageKey != key {
+		t.Fatalf("storage_key=%q want %q", row.StorageKey, key)
+	}
+	if !bytes.Equal(row.Content, content) {
+		t.Fatal("迁移后 content 被清空")
+	}
+}
+
+func TestMigrateMCPUploadsAndBackfills(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	content := []byte("console.log('mcp')")
+	insertMCPFile(t, st, "mcp-1", "server/index.js", content, bodySHA(content), "")
+
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		BatchSize: 200,
+		Only:      map[string]bool{"mcp": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Migrated != 1 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	key := "mcp/mcp-1/server/index.js"
+	if got := readObject(t, objects, key); !bytes.Equal(got, content) {
+		t.Fatalf("对象内容=%q", got)
+	}
+	row := readMCPRow(t, st, "mcp-1", "server/index.js")
+	if row.StorageKey != key || !bytes.Equal(row.Content, content) {
+		t.Fatalf("row=%+v", row)
+	}
+}
+
+func TestMigrateSkillsRejectsSizeAndSHAMismatch(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	content := []byte("payload")
+	insertSkillFile(t, st, "skill-1", "size.txt", content, bodySHA(content), "")
+	if err := st.DB.Table("skill_files").Where("skill_id = ? AND path = ?", "skill-1", "size.txt").
+		Update("size", int64(len(content)+1)).Error; err != nil {
+		t.Fatal(err)
+	}
+	insertSkillFile(t, st, "skill-1", "sha.txt", content, strings.Repeat("0", 64), "")
+
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		BatchSize: 200,
+		Only:      map[string]bool{"skills": true},
+	})
+	if err == nil {
+		t.Fatal("校验失败应汇总为非 0 错误")
+	}
+	if report.Failed != 2 || report.Migrated != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	for _, path := range []string{"size.txt", "sha.txt"} {
+		row := readSkillRow(t, st, "skill-1", path)
+		if row.StorageKey != "" || !bytes.Equal(row.Content, content) {
+			t.Fatalf("失败行不应上传或回填: %+v", row)
+		}
+		if _, err := objects.Head(context.Background(), "skills/skill-1/"+path); !errors.Is(err, objectstore.ErrNotFound) {
+			t.Fatalf("失败行不应上传对象: %v", err)
+		}
+	}
+}
+
+func TestMigrateSkillsIsIdempotentWithBatchSizeOne(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	first := []byte("first")
+	second := []byte("second")
+	insertSkillFile(t, st, "skill-1", "a.txt", first, bodySHA(first), "")
+	insertSkillFile(t, st, "skill-1", "b.txt", second, bodySHA(second), "")
+	counted := &countingStore{Store: objects}
+	objectstore.Configure(objectstore.Settings{Store: counted})
+
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		BatchSize: 1,
+		Only:      map[string]bool{"skills": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Scanned != 2 || report.Migrated != 2 || report.Failed != 0 {
+		t.Fatalf("first report=%+v", report)
+	}
+	writes := counted.writes
+	if writes != 2 {
+		t.Fatalf("首次写入次数=%d", writes)
+	}
+
+	report, err = migrateSelected(context.Background(), st, migrateOptions{
+		BatchSize: 1,
+		Only:      map[string]bool{"skills": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Scanned != 2 || report.Migrated != 0 || report.Skipped != 2 {
+		t.Fatalf("second report=%+v", report)
+	}
+	if counted.writes != writes {
+		t.Fatalf("重复执行写入了 %d 个对象", counted.writes-writes)
+	}
+}
+
+func TestMigrateSkillsContinuesAfterPutFailure(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	bad := []byte("bad")
+	good := []byte("good")
+	insertSkillFile(t, st, "skill-1", "a.txt", bad, bodySHA(bad), "")
+	insertSkillFile(t, st, "skill-1", "b.txt", good, bodySHA(good), "")
+	objectstore.Configure(objectstore.Settings{Store: failingPutStore{Store: objects, failKey: "skills/skill-1/a.txt"}})
+
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		BatchSize: 200,
+		Only:      map[string]bool{"skills": true},
+	})
+	if err == nil {
+		t.Fatal("单条失败应汇总为非 0 错误")
+	}
+	if report.Failed != 1 || report.Migrated != 1 {
+		t.Fatalf("report=%+v", report)
+	}
+	if row := readSkillRow(t, st, "skill-1", "a.txt"); row.StorageKey != "" {
+		t.Fatalf("失败行被回填: %+v", row)
+	}
+	if row := readSkillRow(t, st, "skill-1", "b.txt"); row.StorageKey != "skills/skill-1/b.txt" {
+		t.Fatalf("后续行未迁移: %+v", row)
+	}
+}
+
+func TestMigrateArtifactsConcatenatesChunks(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	chunks := [][]byte{[]byte("hello "), []byte("world")}
+	payload := bytes.Join(chunks, nil)
+	insertArtifactBlob(t, st, "run-1", "blob-1", chunks, int64(len(payload)), bodySHA(payload))
+
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		BatchSize: 200,
+		Only:      map[string]bool{"artifacts": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Migrated != 1 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	key := "artifacts/run-1/blob-1"
+	if got := readObject(t, objects, key); !bytes.Equal(got, payload) {
+		t.Fatalf("对象内容=%q", got)
+	}
+	row := readArtifactRow(t, st, "run-1", "blob-1")
+	if row.StorageKey != key {
+		t.Fatalf("storage_key=%q", row.StorageKey)
+	}
+	if countArtifactChunks(t, st, "run-1", "blob-1") != int64(len(chunks)) {
+		t.Fatal("迁移后 chunks 被删除")
+	}
+}
+
+func TestMigrateArtifactsReportsBadDigestAndMissingChunks(t *testing.T) {
+	st, _ := newBlobFixture(t)
+	insertArtifactBlob(t, st, "run-1", "bad-digest", [][]byte{[]byte("abc")}, 3, strings.Repeat("0", 64))
+	insertArtifactBlob(t, st, "run-1", "no-chunks", nil, 5, bodySHA([]byte("hello")))
+
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		BatchSize: 200,
+		Only:      map[string]bool{"artifacts": true},
+	})
+	if err == nil {
+		t.Fatal("校验失败应汇总为非 0 错误")
+	}
+	if report.Failed != 2 || report.Migrated != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	for _, id := range []string{"bad-digest", "no-chunks"} {
+		if row := readArtifactRow(t, st, "run-1", id); row.StorageKey != "" {
+			t.Fatalf("失败行被回填: %+v", row)
+		}
+	}
+	if countArtifactChunks(t, st, "run-1", "bad-digest") != 1 {
+		t.Fatal("失败后旧 chunks 丢失")
+	}
+}
+
+func TestMigratePreviewsSkipsExistingObjects(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	content := []byte("preview-bundle")
+	sha := bodySHA(content)
+	insertPreviewBlob(t, st, sha, content)
+	key := "previews/" + sha
+	if _, err := objects.Put(context.Background(), key, bytes.NewReader(content), int64(len(content)), "application/octet-stream"); err != nil {
+		t.Fatal(err)
+	}
+	counted := &countingStore{Store: objects}
+	objectstore.Configure(objectstore.Settings{Store: counted})
+
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		BatchSize: 200,
+		Only:      map[string]bool{"previews": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Scanned != 1 || report.Skipped != 1 || report.Migrated != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	if counted.writes != 0 {
+		t.Fatalf("已存在的对象被重复上传 %d 次", counted.writes)
+	}
+}
+
+func TestMigratePreviewsUploadsMissingAndKeepsDB(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	content := []byte("preview-bundle")
+	sha := bodySHA(content)
+	insertPreviewBlob(t, st, sha, content)
+	key := "previews/" + sha
+
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		BatchSize: 200,
+		Only:      map[string]bool{"previews": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Migrated != 1 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	if got := readObject(t, objects, key); !bytes.Equal(got, content) {
+		t.Fatalf("对象内容=%q", got)
+	}
+	var row struct {
+		SHA256 string `gorm:"column:sha256"`
+		Size   int64  `gorm:"column:size"`
+	}
+	if err := st.DB.Table("preview_blobs").Where("sha256 = ?", sha).Take(&row).Error; err != nil {
+		t.Fatalf("preview_blobs 行丢失: %v", err)
+	}
+	if row.Size != int64(len(content)) {
+		t.Fatalf("preview_blobs 被修改: %+v", row)
+	}
+}
+
+func TestMigratePreviewsDryRunHeadsOnly(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	content := []byte("preview-bundle")
+	sha := bodySHA(content)
+	insertPreviewBlob(t, st, sha, content)
+	counted := &countingStore{Store: objects}
+	objectstore.Configure(objectstore.Settings{Store: counted})
+
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		DryRun:    true,
+		BatchSize: 200,
+		Only:      map[string]bool{"previews": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Scanned != 1 || report.Planned != 1 || report.Skipped != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	if counted.writes != 0 {
+		t.Fatalf("dry-run 写入 %d 个对象", counted.writes)
+	}
+	if _, err := objects.Head(context.Background(), "previews/"+sha); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("dry-run 不应上传对象: %v", err)
+	}
+}
+
+func TestVerifyPreviewsReportsMissingAndInconsistent(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	missing := []byte("missing-bundle")
+	bad := []byte("bad-bundle")
+	missingSHA := bodySHA(missing)
+	badSHA := bodySHA(bad)
+	insertPreviewBlob(t, st, missingSHA, missing)
+	insertPreviewBlob(t, st, badSHA, bad)
+	if report, err := migrateSelected(context.Background(), st, migrateOptions{
+		BatchSize: 200,
+		Only:      map[string]bool{"previews": true},
+	}); err != nil || report.Migrated != 2 {
+		t.Fatalf("准备迁移 report=%+v err=%v", report, err)
+	}
+	if err := objects.Delete(context.Background(), "previews/"+missingSHA); err != nil {
+		t.Fatal(err)
+	}
+	tampered := []byte("bad-bundlE")
+	if _, err := objects.Put(context.Background(), "previews/"+badSHA, bytes.NewReader(tampered), int64(len(tampered)), "application/octet-stream"); err != nil {
+		t.Fatal(err)
+	}
+	counted := &countingStore{Store: objects}
+	objectstore.Configure(objectstore.Settings{Store: counted})
+
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		Verify:    true,
+		BatchSize: 200,
+		Only:      map[string]bool{"previews": true},
+	})
+	if err == nil {
+		t.Fatal("verify 发现缺失/不一致时应非 0")
+	}
+	if report.Verified != 0 || report.Missing != 1 || report.Inconsistent != 1 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	if counted.writes != 0 {
+		t.Fatalf("verify 写入 %d 次", counted.writes)
+	}
+}
+
+func TestMigrateIssuesUploadsAndBackfills(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	data := []byte("fake-png-bytes")
+	insertIssueImage(t, st, "issue-1", "image-1", "image/png", data)
+
+	opts := migrateOptions{BatchSize: 200, Only: map[string]bool{"issues": true}}
+	report, err := migrateSelected(context.Background(), st, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Migrated != 1 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	key := "issues/issue-1/image-1"
+	if got := readObject(t, objects, key); !bytes.Equal(got, data) {
+		t.Fatalf("对象内容=%q", got)
+	}
+	row := readIssueImageRow(t, st, "issue-1", "image-1")
+	if row.StorageKey != key || row.SizeBytes != int64(len(data)) || row.SHA256 != bodySHA(data) {
+		t.Fatalf("row=%+v", row)
+	}
+	if !bytes.Equal(row.Data, data) {
+		t.Fatal("迁移后 data 被清空")
+	}
+
+	counted := &countingStore{Store: objects}
+	objectstore.Configure(objectstore.Settings{Store: counted})
+	report, err = migrateSelected(context.Background(), st, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Skipped != 1 || report.Migrated != 0 {
+		t.Fatalf("repeat report=%+v", report)
+	}
+	if counted.writes != 0 {
+		t.Fatalf("重复执行写入 %d 次", counted.writes)
+	}
+}
+
+func TestMigrateDryRunWritesNothingAcrossDomains(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	skill := []byte("skill")
+	artifact := []byte("artifact")
+	preview := []byte("preview")
+	issue := []byte("issue")
+	insertSkillFile(t, st, "skill-1", "a.txt", skill, bodySHA(skill), "")
+	insertArtifactBlob(t, st, "run-1", "blob-1", [][]byte{artifact}, int64(len(artifact)), bodySHA(artifact))
+	insertPreviewBlob(t, st, bodySHA(preview), preview)
+	insertIssueImage(t, st, "issue-1", "image-1", "image/png", issue)
+	counted := &countingStore{Store: objects}
+	objectstore.Configure(objectstore.Settings{Store: counted})
+
+	selected, err := parseOnly("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		AssistantDir: t.TempDir(),
+		DryRun:       true,
+		BatchSize:    200,
+		Only:         selected,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Planned != 4 || report.Skipped != 0 || report.Migrated != 0 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	if counted.writes != 0 {
+		t.Fatalf("dry-run 写入 %d 次", counted.writes)
+	}
+	if row := readSkillRow(t, st, "skill-1", "a.txt"); row.StorageKey != "" {
+		t.Fatal("dry-run 回填了 skills")
+	}
+	if row := readArtifactRow(t, st, "run-1", "blob-1"); row.StorageKey != "" {
+		t.Fatal("dry-run 回填了 artifacts")
+	}
+	if row := readIssueImageRow(t, st, "issue-1", "image-1"); row.StorageKey != "" || row.SizeBytes != 0 || row.SHA256 != "" {
+		t.Fatal("dry-run 回填了 issues")
+	}
+	if _, err := objects.Head(context.Background(), "previews/"+bodySHA(preview)); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("dry-run 上传了 preview: %v", err)
+	}
+}
+
+func TestVerifyDatabaseDomainsReportsProblems(t *testing.T) {
+	st, objects := newBlobFixture(t)
+	skill := []byte("hello")
+	artifact := []byte("artifact")
+	issue := []byte("issue-image")
+	insertSkillFile(t, st, "skill-1", "a.txt", skill, bodySHA(skill), "")
+	insertArtifactBlob(t, st, "run-1", "blob-1", [][]byte{artifact}, int64(len(artifact)), bodySHA(artifact))
+	insertIssueImage(t, st, "issue-1", "image-1", "image/png", issue)
+	only := map[string]bool{"skills": true, "artifacts": true, "issues": true}
+	if report, err := migrateSelected(context.Background(), st, migrateOptions{BatchSize: 200, Only: only}); err != nil || report.Migrated != 3 {
+		t.Fatalf("准备迁移 report=%+v err=%v", report, err)
+	}
+	tampered := []byte("jello") // 与原文同长，只破坏 SHA。
+	if _, err := objects.Put(context.Background(), "skills/skill-1/a.txt", bytes.NewReader(tampered), int64(len(tampered)), "application/octet-stream"); err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.Delete(context.Background(), "artifacts/run-1/blob-1"); err != nil {
+		t.Fatal(err)
+	}
+	mcp := []byte("unmigrated")
+	insertMCPFile(t, st, "mcp-1", "index.js", mcp, bodySHA(mcp), "")
+	// metadata 缺失 SHA 时 verify 必须下载计算；counting 证明 verify 零写入。
+	counted := &countingStore{Store: noMetadataStore{Store: objects}}
+	objectstore.Configure(objectstore.Settings{Store: counted})
+
+	only = map[string]bool{"skills": true, "mcp": true, "artifacts": true, "issues": true}
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		Verify: true, BatchSize: 1, Only: only,
+	})
+	if err == nil {
+		t.Fatal("verify 应因缺失/不一致非 0")
+	}
+	if report.Verified != 1 || report.Missing != 1 || report.Inconsistent != 1 || report.Unmigrated != 1 || report.Failed != 0 {
+		t.Fatalf("report=%+v", report)
+	}
+	if counted.writes != 0 {
+		t.Fatalf("verify 写入 %d 次", counted.writes)
+	}
+	if row := readMCPRow(t, st, "mcp-1", "index.js"); row.StorageKey != "" {
+		t.Fatal("verify 回填了未迁移行")
+	}
+	if got := readObject(t, objects, "skills/skill-1/a.txt"); !bytes.Equal(got, tampered) {
+		t.Fatal("verify 修改了对象")
+	}
+}
+
+func newBlobFixture(t *testing.T) (*repo.Store, *objectstore.MemoryStore) {
+	t.Helper()
+	st, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := objectstore.NewMemoryStore()
+	objectstore.Configure(objectstore.Settings{Store: objects})
+	t.Cleanup(func() {
+		objectstore.Configure(objectstore.Settings{})
+		st.Close()
+	})
+	return st, objects
+}
+
+type fileRowState struct {
+	StorageKey string `gorm:"column:storage_key"`
+	Content    []byte `gorm:"column:content"`
+	Size       int64  `gorm:"column:size"`
+	SHA256     string `gorm:"column:sha256"`
+}
+
+func insertSkillFile(t *testing.T, st *repo.Store, skillID, path string, content []byte, sha, storageKey string) {
+	t.Helper()
+	insertRow(t, st, "skill_files", map[string]any{
+		"skill_id": skillID, "path": path, "content": content, "size": int64(len(content)),
+		"sha256": sha, "unix_mode": uint32(0o644), "storage_key": storageKey,
+	})
+}
+
+func insertMCPFile(t *testing.T, st *repo.Store, mcpID, path string, content []byte, sha, storageKey string) {
+	t.Helper()
+	insertRow(t, st, "mcp_files", map[string]any{
+		"mcp_id": mcpID, "path": path, "content": content, "size": int64(len(content)),
+		"sha256": sha, "unix_mode": uint32(0o644), "storage_key": storageKey,
+	})
+}
+
+func insertArtifactBlob(t *testing.T, st *repo.Store, runID, blobID string, chunks [][]byte, size int64, digest string) {
+	t.Helper()
+	for i, chunk := range chunks {
+		insertRow(t, st, "run_artifact_blob_chunks", map[string]any{
+			"run_id": runID, "blob_id": blobID, "sequence": i, "data": chunk,
+		})
+	}
+	insertRow(t, st, "run_artifact_blobs", map[string]any{
+		"run_id": runID, "id": blobID, "size": size, "digest": digest, "storage_key": "",
+	})
+}
+
+func insertPreviewBlob(t *testing.T, st *repo.Store, sha string, content []byte) {
+	t.Helper()
+	insertRow(t, st, "preview_blobs", map[string]any{
+		"sha256": sha, "content": content, "size": int64(len(content)),
+	})
+}
+
+func insertIssueImage(t *testing.T, st *repo.Store, issueID, imageID, mediaType string, data []byte) {
+	t.Helper()
+	insertRow(t, st, "issue_images", map[string]any{
+		"issue_id": issueID, "id": imageID, "name": imageID + ".png", "media_type": mediaType,
+		"data": data, "storage_key": "", "size_bytes": int64(0), "sha256": "", "position": 0,
+	})
+}
+
+func insertRow(t *testing.T, st *repo.Store, table string, values map[string]any) {
+	t.Helper()
+	if err := st.DB.Table(table).Create(values).Error; err != nil {
+		t.Fatalf("插入 %s: %v", table, err)
+	}
+}
+
+func readSkillRow(t *testing.T, st *repo.Store, skillID, path string) fileRowState {
+	t.Helper()
+	var row fileRowState
+	if err := st.DB.Table("skill_files").Where("skill_id = ? AND path = ?", skillID, path).Take(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+func readMCPRow(t *testing.T, st *repo.Store, mcpID, path string) fileRowState {
+	t.Helper()
+	var row fileRowState
+	if err := st.DB.Table("mcp_files").Where("mcp_id = ? AND path = ?", mcpID, path).Take(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+type artifactRowState struct {
+	StorageKey string `gorm:"column:storage_key"`
+	Size       int64  `gorm:"column:size"`
+	Digest     string `gorm:"column:digest"`
+}
+
+func readArtifactRow(t *testing.T, st *repo.Store, runID, blobID string) artifactRowState {
+	t.Helper()
+	var row artifactRowState
+	if err := st.DB.Table("run_artifact_blobs").Where("run_id = ? AND id = ?", runID, blobID).Take(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+func countArtifactChunks(t *testing.T, st *repo.Store, runID, blobID string) int64 {
+	t.Helper()
+	var count int64
+	if err := st.DB.Table("run_artifact_blob_chunks").Where("run_id = ? AND blob_id = ?", runID, blobID).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+type issueRowState struct {
+	StorageKey string `gorm:"column:storage_key"`
+	SizeBytes  int64  `gorm:"column:size_bytes"`
+	SHA256     string `gorm:"column:sha256"`
+	Data       []byte `gorm:"column:data"`
+}
+
+func readIssueImageRow(t *testing.T, st *repo.Store, issueID, imageID string) issueRowState {
+	t.Helper()
+	var row issueRowState
+	if err := st.DB.Table("issue_images").Where("issue_id = ? AND id = ?", issueID, imageID).Take(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+func readObject(t *testing.T, objects *objectstore.MemoryStore, key string) []byte {
+	t.Helper()
+	reader, err := objects.Open(context.Background(), key)
+	if err != nil {
+		t.Fatalf("打开对象 %s: %v", key, err)
+	}
+	defer reader.Close()
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }

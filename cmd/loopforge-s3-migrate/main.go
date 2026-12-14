@@ -27,8 +27,8 @@ func run(args []string) error {
 	dsn := flags.String("mysql-dsn", os.Getenv("AGENTFLOW_MYSQL_DSN"), "MySQL DSN，默认取 AGENTFLOW_MYSQL_DSN")
 	dryRun := flags.Bool("dry-run", false, "只统计并打印迁移计划，不写 DB/S3")
 	verify := flags.Bool("verify", false, "只读校验已迁移对象，不写 DB/S3")
-	only := flags.String("only", "", "要迁移的领域，逗号分隔；当前仅支持 assistant")
-	batchSize := flags.Int("batch-size", 200, "每个领域的批大小")
+	only := flags.String("only", "", "要迁移的领域，逗号分隔：assistant,skills,mcp,artifacts,previews,issues；默认全部")
+	batchSize := flags.Int("batch-size", 200, "每个领域的批大小（DB 领域）")
 	assistantDir := flags.String("assistant-dir", defaultAssistantDir(), "助手会话数据目录")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -39,12 +39,13 @@ func run(args []string) error {
 	if *batchSize <= 0 {
 		return errors.New("--batch-size 必须为正数")
 	}
-	if err := validateOnly(*only); err != nil {
+	selected, err := parseOnly(*only)
+	if err != nil {
 		return err
 	}
 
 	pingCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	err := objectstore.ConfigureFromEnv(pingCtx)
+	err = objectstore.ConfigureFromEnv(pingCtx)
 	cancel()
 	if err != nil {
 		return err
@@ -60,24 +61,18 @@ func run(args []string) error {
 	defer st.Close()
 	attachmentstore.Configure(st)
 
-	report, err := migrate(context.Background(), st, *assistantDir, *dryRun, *verify)
+	report, err := migrateSelected(context.Background(), st, migrateOptions{
+		AssistantDir: *assistantDir,
+		DryRun:       *dryRun,
+		Verify:       *verify,
+		BatchSize:    *batchSize,
+		Only:         selected,
+	})
 	fmt.Print(report.summary(*dryRun, *verify))
 	for _, problem := range report.problems {
 		fmt.Println(problem)
 	}
 	return err
-}
-
-// validateOnly 校验 --only；本票只实现 assistant，其余领域报告未实现。
-func validateOnly(raw string) error {
-	for _, part := range strings.Split(raw, ",") {
-		domain := strings.TrimSpace(part)
-		if domain == "" || domain == "assistant" {
-			continue
-		}
-		return fmt.Errorf("--only %q not implemented", domain)
-	}
-	return nil
 }
 
 func defaultAssistantDir() string {
