@@ -1,0 +1,66 @@
+# LoopForge 服务器部署编排：镜像从 Harbor 拉取，MySQL / OceanBase（MySQL 模式）由外部提供。
+# 与仓库根目录 compose.yaml 的区别：不启动 mysql 容器，数据库连接走 AGENTFLOW_MYSQL_DSN。
+# 所有持久状态都放在 LOOPFORGE_DATA_DIR，宿主机与容器内保持同一绝对路径。
+name: ${COMPOSE_PROJECT_NAME:-loopforge}
+services:
+  platform:
+    image: ${LOOPFORGE_IMAGE:?LOOPFORGE_IMAGE 未配置}
+    pull_policy: always
+    platform: linux/amd64
+    ports:
+      - "${LOOPFORGE_BIND:-0.0.0.0}:${AGENTFLOW_HTTP_PORT:-8090}:8080"
+    environment:
+      AGENTFLOW_HTTP_PORT: 8080
+      AGENTFLOW_MYSQL_DSN: ${AGENTFLOW_MYSQL_DSN:?AGENTFLOW_MYSQL_DSN 未配置}
+      AGENTFLOW_SESSION_SECRET: ${AGENTFLOW_SESSION_SECRET:?AGENTFLOW_SESSION_SECRET 未配置}
+      AGENTFLOW_AUTH_REQUIRED: "true"
+      AGENTFLOW_ALLOW_SIGNUP: ${AGENTFLOW_ALLOW_SIGNUP:-true}
+      AGENTFLOW_SECURE_COOKIES: ${AGENTFLOW_SECURE_COOKIES:-false}
+      AGENTFLOW_GITHUB_CLIENT_ID: ${AGENTFLOW_GITHUB_CLIENT_ID:-}
+      AGENTFLOW_GONGFENG_HOST: ${AGENTFLOW_GONGFENG_HOST:-}
+      AGENTFLOW_TAPD_HOST: ${AGENTFLOW_TAPD_HOST:-}
+      AGENTFLOW_MCP_TOKEN: ${AGENTFLOW_MCP_TOKEN:-}
+      AGENTFLOW_GIT_SSH_KNOWN_HOSTS: ${AGENTFLOW_GIT_SSH_KNOWN_HOSTS:-}
+      AGENTFLOW_S3_ENDPOINT: ${AGENTFLOW_S3_ENDPOINT:-}
+      AGENTFLOW_S3_REGION: ${AGENTFLOW_S3_REGION:-}
+      AGENTFLOW_S3_BUCKET: ${AGENTFLOW_S3_BUCKET:-}
+      AGENTFLOW_S3_ACCESS_KEY_ID: ${AGENTFLOW_S3_ACCESS_KEY_ID:-}
+      AGENTFLOW_S3_SECRET_ACCESS_KEY: ${AGENTFLOW_S3_SECRET_ACCESS_KEY:-}
+      AGENTFLOW_S3_SESSION_TOKEN: ${AGENTFLOW_S3_SESSION_TOKEN:-}
+      AGENTFLOW_S3_USE_PATH_STYLE: ${AGENTFLOW_S3_USE_PATH_STYLE:-}
+      AGENTFLOW_S3_PREFIX: ${AGENTFLOW_S3_PREFIX:-}
+      AGENTFLOW_S3_REQUIRED: ${AGENTFLOW_S3_REQUIRED:-}
+      AGENTFLOW_ASSISTANT_SESSION_DIR: ${LOOPFORGE_DATA_DIR:?LOOPFORGE_DATA_DIR 未配置}/assistant
+      AGENTFLOW_CONVERSATION_DIR: ${LOOPFORGE_DATA_DIR}/conversations
+      AGENTFLOW_CLARIFY_SESSION_DIR: ${LOOPFORGE_DATA_DIR}/clarify
+      AGENTFLOW_BASELINE_ALIGN_EXECUTOR: ${AGENTFLOW_BASELINE_ALIGN_EXECUTOR:-}
+      AGENTFLOW_SKIP_CODEBUDDY_INSTALL: ${AGENTFLOW_SKIP_CODEBUDDY_INSTALL:-}
+      AGENTFLOW_ASSISTANT_MODEL: ${AGENTFLOW_ASSISTANT_MODEL:-}
+      AGENTFLOW_ASSISTANT_MODELS: ${AGENTFLOW_ASSISTANT_MODELS:-}
+      AGENTFLOW_APPROVAL_EGRESS_ALLOW_CIDRS: ${AGENTFLOW_APPROVAL_EGRESS_ALLOW_CIDRS:-}
+      AGENTFLOW_PREVIEW_PUBLIC_URL: ${AGENTFLOW_PREVIEW_PUBLIC_URL:-}
+      AGENTFLOW_PLATFORM_MCP_URL: ${AGENTFLOW_PLATFORM_MCP_URL:-http://platform:8080}
+      AGENTFLOW_DOCKER_NETWORK: ${COMPOSE_PROJECT_NAME:-loopforge}_default
+      AGENTFLOW_ISOLATED_IMAGE: ${LOOPFORGE_IMAGE:?LOOPFORGE_IMAGE 未配置}
+      HOME: ${LOOPFORGE_DATA_DIR}/home
+      AGENTFLOW_RUNNER_BINARY: /app/bin/agentflow-runner-{os}-{arch}
+      AGENTFLOW_GATE_MCP_BINARY: /app/bin/agentflow-gate-mcp-{os}-{arch}
+      # Claude Code is not bundled; it is installed from npm here on first use.
+      AGENTFLOW_RUNTIME_CLI_DIR: ${LOOPFORGE_DATA_DIR}/cli
+    command: ["-workspaces", "${LOOPFORGE_DATA_DIR}/workspaces"]
+    volumes:
+      # 数据目录在宿主机与容器内路径一致：Docker 沙箱按宿主路径挂载工作区。
+      - ${LOOPFORGE_DATA_DIR:?LOOPFORGE_DATA_DIR 未配置}:${LOOPFORGE_DATA_DIR}
+      - ${LOOPFORGE_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+      start_period: 10s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 100m
+        max-file: "5"
