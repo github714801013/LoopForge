@@ -425,7 +425,7 @@ func TestRefreshWorkflowForStoppedRunStatuses(t *testing.T) {
 			got, _ := s.Run(run.ID)
 			if tc.wantError {
 				if got.WorkflowSnapshot.Version != 1 {
-					t.Fatalf("active run changed SOP: v%d", got.WorkflowSnapshot.Version)
+					t.Fatalf("active run changed LOOP: v%d", got.WorkflowSnapshot.Version)
 				}
 				return
 			}
@@ -526,7 +526,7 @@ func TestFailedRunCanRefreshSOPThenReplayWithContext(t *testing.T) {
 	}
 	run := domain.Run{ID: "run-repair-failed-sop", WorkflowID: old.ID, WorkflowSnapshot: old, Status: "failed", Nodes: map[string]*domain.NodeRun{
 		"done":   {NodeID: "done", Status: "succeeded"},
-		"broken": {NodeID: "broken", Status: "failed", Error: "SOP script is wrong"},
+		"broken": {NodeID: "broken", Status: "failed", Error: "LOOP script is wrong"},
 	}}
 	if err := s.PutRun(run); err != nil {
 		t.Fatal(err)
@@ -534,7 +534,7 @@ func TestFailedRunCanRefreshSOPThenReplayWithContext(t *testing.T) {
 	if err := e.RefreshRunSOP(run.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Retry(run.ID, "broken", "SOP 修正后重跑", "按新检查步骤执行"); err != nil {
+	if err := e.Retry(run.ID, "broken", "LOOP 修正后重跑", "按新检查步骤执行"); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := s.Run(run.ID)
@@ -559,7 +559,7 @@ func TestResumePausedAfterLastStepWithoutInterruptedNode(t *testing.T) {
 	}
 	got, _ := s.Run(finished.ID)
 	if got.PauseRequested || got.Status != "running" || got.Nodes["close"].Status != "succeeded" {
-		t.Fatalf("finished SOP was not handed back: status=%s pause=%v", got.Status, got.PauseRequested)
+		t.Fatalf("finished LOOP was not handed back: status=%s pause=%v", got.Status, got.PauseRequested)
 	}
 
 	gated := finished
@@ -570,7 +570,14 @@ func TestResumePausedAfterLastStepWithoutInterruptedNode(t *testing.T) {
 	if err := s.PutRun(gated); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.ResumePaused(gated.ID, ""); err == nil || !strings.Contains(err.Error(), "paused node not found") {
-		t.Fatalf("human gate resume err = %v", err)
+	// A pause flag left on a run parked at an ordinary gate is stale: resume
+	// drops the flag so the gate decision becomes available again, without
+	// approving the gate itself.
+	if err := e.ResumePaused(gated.ID, ""); err != nil {
+		t.Fatalf("stale pause at gate resume err = %v", err)
+	}
+	gotGate, _ := s.Run(gated.ID)
+	if gotGate.PauseRequested || gotGate.Status != "waiting" || gotGate.Nodes["close"].Status != "waiting_approval" {
+		t.Fatalf("stale pause at gate not dropped: status=%s pause=%v node=%s", gotGate.Status, gotGate.PauseRequested, gotGate.Nodes["close"].Status)
 	}
 }

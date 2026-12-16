@@ -8,7 +8,7 @@ import (
 var genericDockerEpoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // genericBackendDockerfileContent is the platform default image for the
-// LoopForge backend delivery SOP: Node (agent CLIs) + Go + git. It follows
+// LoopForge backend delivery LOOP: Node (agent CLIs) + Go + git. It follows
 // the SkillHub backend image that already runs on the production CVM.
 const genericBackendDockerfileContent = `FROM node:22-bookworm-slim
 
@@ -17,7 +17,7 @@ ARG CODEX_PACKAGE=@openai/codex
 ARG CODEBUDDY_PACKAGE=@tencent-ai/codebuddy-code
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash ca-certificates curl git jq openssh-client python3 ripgrep \
+    && apt-get install -y --no-install-recommends bash ca-certificates curl gh git jq openssh-client python3 ripgrep \
     && rm -rf /var/lib/apt/lists/* \
     && npm install -g "${CLAUDE_CODE_PACKAGE}" "${CODEX_PACKAGE}" \
     && if [ -n "${CODEBUDDY_PACKAGE}" ]; then npm install -g "${CODEBUDDY_PACKAGE}"; fi
@@ -74,11 +74,12 @@ WORKDIR /workspace
 CMD ["sh", "-lc", "trap : TERM INT; sleep infinity & wait"]
 `
 
-// GenericDockerSandbox is the shared docker profile bound by the generic SOP.
+// GenericDockerSandbox is the shared docker profile bound by the generic LOOP.
 func GenericDockerSandbox() domain.SandboxProfile {
 	return domain.SandboxProfile{
 		ID:         GenericDockerSandboxID,
 		Name:       "通用后端容器沙箱",
+		Toolchain:  "Node.js 22、npm、Go 1.22、Python 3、Git、GitHub CLI、GCC",
 		ProjectID:  "platform",
 		Shared:     true,
 		Driver:     "docker",

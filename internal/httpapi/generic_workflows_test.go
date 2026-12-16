@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -235,8 +236,11 @@ func TestGenericTemplateCloneCreatesProjectRolesAndRemapsNodes(t *testing.T) {
 		if !found {
 			t.Fatalf("template skill %q was not cloned into the project", id)
 		}
-		if skill.ProjectID != "alpha" || skill.Shared || skill.Content == "" {
+		if skill.ProjectID != "alpha" || skill.Shared || skill.Content != "" {
 			t.Fatalf("cloned skill %q = %+v", id, skill)
+		}
+		if body, found := s.SkillFileContent(id, "SKILL.md"); !found || len(body) == 0 {
+			t.Fatalf("cloned skill %q is missing its SKILL.md", id)
 		}
 	}
 	var coreBindings int
@@ -345,11 +349,11 @@ func TestGenericTemplateCloneCreatesProjectRolesAndRemapsNodes(t *testing.T) {
 
 // No clone may occupy a generic template id: the store row would shadow the
 // built-in template in the detail endpoint. This covers both a regular source
-// SOP and the template itself.
+// LOOP and the template itself.
 func TestGenericTemplateIDCannotBeTakenByAnyClone(t *testing.T) {
 	h, s := newGenericTemplateServer(t)
 	requestJSON[domain.WorkflowDefinition](t, h, http.MethodPut, "/api/workflows", domain.WorkflowDefinition{
-		ID: "regular-sop", Name: "普通 SOP", SandboxProfileID: "test-native", ProjectID: "alpha", Nodes: []domain.WorkflowNode{}, Edges: []domain.WorkflowEdge{},
+		ID: "regular-sop", Name: "普通 LOOP", SandboxProfileID: "test-native", ProjectID: "alpha", Nodes: []domain.WorkflowNode{}, Edges: []domain.WorkflowEdge{},
 	}, http.StatusOK)
 	requestJSON[map[string]string](t, h, http.MethodPost,
 		"/api/workflows/regular-sop/clone",
@@ -377,7 +381,7 @@ func TestGenericTemplateIDCannotBeTakenByAnyClone(t *testing.T) {
 func TestGenericTemplateSurvivesLegacyCollidingRow(t *testing.T) {
 	h, s := newGenericTemplateServer(t)
 	legacy := domain.WorkflowDefinition{
-		ID: repo.GenericBackendDeliveryWorkflowID, Name: "历史同 ID SOP", SandboxProfileID: "test-native",
+		ID: repo.GenericBackendDeliveryWorkflowID, Name: "历史同 ID LOOP", SandboxProfileID: "test-native",
 		ProjectID: "alpha", Status: "draft", Version: 1, Nodes: []domain.WorkflowNode{}, Edges: []domain.WorkflowEdge{},
 	}
 	if err := s.PutWorkflow(legacy); err != nil {
@@ -452,7 +456,7 @@ func TestGenericTemplateRunsDirectlyByReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacy := domain.WorkflowDefinition{
-		ID: repo.GenericBackendDeliveryWorkflowID, Name: "历史同 ID SOP", SandboxProfileID: "test-native",
+		ID: repo.GenericBackendDeliveryWorkflowID, Name: "历史同 ID LOOP", SandboxProfileID: "test-native",
 		ProjectID: "alpha", Status: "draft", Version: 1, Nodes: []domain.WorkflowNode{}, Edges: []domain.WorkflowEdge{},
 	}
 	if err := s.PutWorkflow(legacy); err != nil {
@@ -594,14 +598,14 @@ func TestGenericTemplateReadoptKeepsLocalMCPBinding(t *testing.T) {
 }
 
 // A failed workflow persist keeps the cloned assets on purpose: a concurrent
-// adoption may already reference them, so deleting would break a healthy SOP.
+// adoption may already reference them, so deleting would break a healthy LOOP.
 // They are pre-created assets — the retry reuses them idempotently.
 func TestGenericTemplateAdoptFailureKeepsAssetsForRetry(t *testing.T) {
 	h, s := newGenericTemplateServer(t)
 	// A colliding row with a higher revision makes PutWorkflow fail with a
 	// revision conflict after the assets were already cloned.
 	if err := s.PutWorkflow(domain.WorkflowDefinition{
-		ID: "conflicting-id", Name: "已有 SOP", SandboxProfileID: "test-native", ProjectID: "alpha", Revision: 5,
+		ID: "conflicting-id", Name: "已有 LOOP", SandboxProfileID: "test-native", ProjectID: "alpha", Revision: 5,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -696,6 +700,34 @@ func TestPlatformAdminCanEditGenericTemplate(t *testing.T) {
 	if published.Version < 2 {
 		t.Fatalf("admin publish version = %d", published.Version)
 	}
+}
+
+func TestPutGenericTemplateAgentRequiresExplicitModel(t *testing.T) {
+	t.Setenv("AGENTFLOW_PLATFORM_ADMINS", "example-admin")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "generic-admin-session-secret")
+	h, s := newGenericTemplateServer(t)
+	if err := s.PutUser(domain.User{LoginName: "example-admin", ChineseName: "Admin"}); err != nil {
+		t.Fatal(err)
+	}
+	admin, ok := s.UserByLoginName("example-admin")
+	if !ok {
+		t.Fatal("platform administrator was not saved")
+	}
+	path := "/api/workflows/" + repo.GenericBackendDeliveryWorkflowID + "/agents"
+	role := domain.AgentDefinition{ID: repo.GenericAgentReview, Name: "Review", ExecutorID: "opencode", Model: "example-model"}
+	saved := requestJSONAuthed[domain.AgentDefinition](t, h, admin, http.MethodPut, path, role, http.StatusOK)
+	if saved.Model != role.Model {
+		t.Fatalf("saved model = %q, want %q", saved.Model, role.Model)
+	}
+
+	invalid := saved
+	invalid.Model = ""
+	errBody := requestJSONAuthed[map[string]string](t, h, admin, http.MethodPut, path, invalid, http.StatusBadRequest)
+	if !strings.Contains(errBody["error"], "需要指定模型") {
+		t.Fatalf("missing model error = %q", errBody["error"])
+	}
+	// The invalid update must not advance the version or otherwise change the role.
+	requestJSONAuthed[domain.AgentDefinition](t, h, admin, http.MethodPut, path, saved, http.StatusOK)
 }
 
 func TestGenericTemplateAgentsAreNotTheCurrentProjectCatalog(t *testing.T) {
