@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/repo"
 	"agentflow/internal/runtime"
 )
 
@@ -388,5 +389,75 @@ func TestWriteConversationAttachmentsMaterializesSelectedFiles(t *testing.T) {
 	req.attachmentOwners = map[string]int64{missing: owner}
 	if err := writeConversationAttachments(root, req); err == nil || !strings.Contains(err.Error(), missing) {
 		t.Fatalf("missing attachment err = %v", err)
+	}
+}
+
+func TestConversationAttachmentsMaterializeObjectAndLegacy(t *testing.T) {
+	t.Setenv("AGENTFLOW_ASSISTANT_SESSION_DIR", t.TempDir())
+	st, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	enableS3WorkbenchAttachments(t, st)
+	const owner = int64(41)
+	objectData := conversationTestPNG(t)
+	objectAttachment, err := saveWorkbenchImage(owner, "object.png", "image/png", objectData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, path, err := loadWorkbenchAttachment(owner, objectAttachment.ID); err != nil || path != "" {
+		t.Fatalf("object attachment path=%q err=%v", path, err)
+	}
+	legacyID := strings.Repeat("4", 32)
+	legacyData := []byte("legacy notes")
+	dir := workbenchAttachmentDir(owner)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := workbenchAttachmentRecord{AssistantAttachment: domain.AssistantAttachment{ID: legacyID, Name: "legacy.txt", MimeType: "text/plain", Size: int64(len(legacyData))}}
+	raw, _ := json.Marshal(legacy)
+	if err := os.WriteFile(filepath.Join(dir, legacyID+".json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, legacyID+".bin"), legacyData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	req := assistantRequest{
+		Messages:         []assistantMessage{{Role: "user", Attachments: []domain.AssistantAttachment{objectAttachment, legacy.AssistantAttachment}}},
+		attachmentIDs:    map[string]bool{objectAttachment.ID: true, legacyID: true},
+		attachmentOwners: map[string]int64{objectAttachment.ID: owner, legacyID: owner},
+	}
+	root := t.TempDir()
+	if err := writeConversationAttachments(root, req); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id   string
+		name string
+		data []byte
+	}{
+		{objectAttachment.ID, objectAttachment.Name, objectData},
+		{legacyID, legacy.AssistantAttachment.Name, legacyData},
+	} {
+		got, err := os.ReadFile(filepath.Join(root, conversationAttachmentPath(tc.id, tc.name)))
+		if err != nil || !bytes.Equal(got, tc.data) {
+			t.Fatalf("materialized %s = %q err=%v", tc.name, got, err)
+		}
+	}
+
+	oversizedID := strings.Repeat("3", 32)
+	oversized := workbenchAttachmentRecord{AssistantAttachment: domain.AssistantAttachment{ID: oversizedID, Name: "big.bin", Size: workbenchAttachmentLimit + 1}}
+	raw, _ = json.Marshal(oversized)
+	if err := os.WriteFile(filepath.Join(dir, oversizedID+".json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, oversizedID+".bin"), make([]byte, workbenchAttachmentLimit+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req.attachmentIDs = map[string]bool{oversizedID: true}
+	req.attachmentOwners = map[string]int64{oversizedID: owner}
+	if err := writeConversationAttachments(root, req); err == nil || !strings.Contains(err.Error(), oversizedID) {
+		t.Fatalf("oversized attachment err = %v", err)
 	}
 }

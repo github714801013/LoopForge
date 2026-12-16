@@ -61,6 +61,17 @@ services:
       AGENTFLOW_TAPD_HOST: ${AGENTFLOW_TAPD_HOST:-}
       AGENTFLOW_MCP_TOKEN: ${AGENTFLOW_MCP_TOKEN:-}
       AGENTFLOW_GIT_SSH_KNOWN_HOSTS: ${AGENTFLOW_GIT_SSH_KNOWN_HOSTS:-}
+      # Optional S3-compatible object storage. Leave the bucket empty for
+      # local/DB storage; production sets REQUIRED=true. See docs/deployment.md.
+      AGENTFLOW_S3_ENDPOINT: ${AGENTFLOW_S3_ENDPOINT:-}
+      AGENTFLOW_S3_REGION: ${AGENTFLOW_S3_REGION:-}
+      AGENTFLOW_S3_BUCKET: ${AGENTFLOW_S3_BUCKET:-}
+      AGENTFLOW_S3_ACCESS_KEY_ID: ${AGENTFLOW_S3_ACCESS_KEY_ID:-}
+      AGENTFLOW_S3_SECRET_ACCESS_KEY: ${AGENTFLOW_S3_SECRET_ACCESS_KEY:-}
+      AGENTFLOW_S3_SESSION_TOKEN: ${AGENTFLOW_S3_SESSION_TOKEN:-}
+      AGENTFLOW_S3_USE_PATH_STYLE: ${AGENTFLOW_S3_USE_PATH_STYLE:-}
+      AGENTFLOW_S3_PREFIX: ${AGENTFLOW_S3_PREFIX:-}
+      AGENTFLOW_S3_REQUIRED: ${AGENTFLOW_S3_REQUIRED:-}
       # Chat Bots: keys sealing Bot secrets (scripts/configure.sh adds one),
       # the address users open from chat links, the maintenance switch and
       # the retention of chat text and records in days (0 keeps forever).

@@ -58,6 +58,9 @@ Preserve the platform architecture; keep deployment-specific adapters isolated. 
 3. 禁止新增 `ensureXxx`/`migrateXxx`/`seedXxx` 之类的启动自愈逻辑写入
    生产路径。测试专用的默认数据只存在于 `internal/repo/opentest.go`
    （`OpenTest`，仅测试调用，生产代码不得引用）。
+4. 例外：`cmd/loopforge-s3-migrate` 是手动执行的一次性对象存储迁移 CLI，
+   不在服务启动路径运行；执行前须先应用 `migrations/043_s3_object_storage.sql`，
+   只回填 `storage_key`/助手附件元数据并保留旧数据，不承担 schema 迁移或 seed。
 
 ## handler 层（internal/httpapi）
 

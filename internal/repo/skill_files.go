@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/objectstore"
 
 	"gorm.io/gorm"
 )
@@ -42,7 +44,12 @@ func (r *CatalogRepo) SkillFileContent(skillID, path string) ([]byte, bool) {
 	if err := r.DB.Where("skill_id = ? AND path = ?", skillID, path).Take(&row).Error; err != nil {
 		return nil, false
 	}
-	return row.Content, true
+	content, err := loadSkillFileContent(row)
+	if err != nil {
+		log.Printf("skill file %s/%s: %v", skillID, path, err)
+		return nil, false
+	}
+	return content, true
 }
 
 // SkillFileContents loads every binary file of a skill (path -> bytes).
@@ -52,10 +59,42 @@ func (r *CatalogRepo) SkillFileContents(skillID string) map[string][]byte {
 		return nil
 	}
 	out := make(map[string][]byte, len(rows))
+	var refs []storageFileRef
 	for _, row := range rows {
-		out[row.Path] = row.Content
+		if row.StorageKey == "" {
+			out[row.Path] = row.Content
+			continue
+		}
+		refs = append(refs, storageFileRef{Path: row.Path, Key: row.StorageKey, Size: row.Size, SHA256: row.SHA256})
+	}
+	if len(refs) == 0 {
+		return out
+	}
+	store := objectstore.Current()
+	if store == nil {
+		log.Printf("skill files %s: object storage is not configured", skillID)
+		return nil
+	}
+	loaded, err := readStorageObjects(store, refs)
+	if err != nil {
+		log.Printf("skill files %s: %v", skillID, err)
+		return nil
+	}
+	for path, content := range loaded {
+		out[path] = content
 	}
 	return out
+}
+
+func loadSkillFileContent(row skillFileRow) ([]byte, error) {
+	if row.StorageKey == "" {
+		return row.Content, nil
+	}
+	store := objectstore.Current()
+	if store == nil {
+		return nil, errors.New("object storage is not configured")
+	}
+	return readStorageObject(store, row.StorageKey, row.Size, row.SHA256)
 }
 
 // SkillFileTotalBytes returns the combined size of the binary files.
@@ -79,18 +118,64 @@ func (r *CatalogRepo) PutSkillFiles(skillID string, files []SkillFileInput) erro
 	if len(files) == 0 {
 		return errors.New("no skill files to store")
 	}
-	now := time.Now().UTC()
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	return r.putSkillFileSet(skillID, files, time.Now().UTC(), nil)
+}
+
+// putSkillFileSet 在对象存储启用时先上传正文，再在单个事务内替换行与 manifest。
+// 事务失败删除本次新上传的对象，事务成功删除被替换的旧对象。
+func (r *CatalogRepo) putSkillFileSet(skillID string, files []SkillFileInput, now time.Time, writeDefinition func(tx *gorm.DB) error) error {
+	for _, file := range files {
+		if err := validateSkillFileInput(file); err != nil {
+			return err
+		}
+	}
+	store := objectstore.Current()
+	oldKeys := skillFileStorageKeys(r.DB, skillID)
+	uploaded := make([]string, 0, len(files))
+	if store != nil {
+		for _, file := range files {
+			key, err := skillFileStorageKey(skillID, file.Path, file.Content)
+			if err != nil {
+				cleanupUploadedObjects(store, uploaded, oldKeys)
+				return err
+			}
+			if err := putStorageObject(store, key, file.Content); err != nil {
+				cleanupUploadedObjects(store, uploaded, oldKeys)
+				return err
+			}
+			uploaded = append(uploaded, key)
+		}
+	}
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		if writeDefinition != nil {
+			if err := writeDefinition(tx); err != nil {
+				return err
+			}
+		}
 		if err := tx.Where("skill_id = ?", skillID).Delete(&skillFileRow{}).Error; err != nil {
 			return err
 		}
-		for _, file := range files {
-			if err := writeSkillFileRow(tx, skillID, file, now); err != nil {
+		for i, file := range files {
+			storageKey := ""
+			if store != nil {
+				storageKey = uploaded[i]
+			}
+			if err := writeSkillFileRow(tx, skillID, file, now, storageKey); err != nil {
 				return err
 			}
 		}
 		return refreshSkillFileRefs(tx, skillID, now)
 	})
+	if err != nil {
+		if store != nil {
+			cleanupUploadedObjects(store, uploaded, oldKeys)
+		}
+		return err
+	}
+	if store != nil {
+		deleteReplacedObjects(store, oldKeys, uploaded)
+	}
+	return nil
 }
 
 // ErrSkillExists is returned when creating a skill with an existing ID.
@@ -129,44 +214,44 @@ func (r *CatalogRepo) PutSkillSnapshot(v domain.SkillDefinition, files []SkillFi
 	}
 	now := time.Now().UTC()
 	v.UpdatedAt = now
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	return r.putSkillFileSet(v.ID, files, now, func(tx *gorm.DB) error {
 		if create {
-			if err := insertSkill(tx, v); err != nil {
-				return err
-			}
-		} else if err := upsert(tx, "skills", map[string]any{
+			return insertSkill(tx, v)
+		}
+		return upsert(tx, "skills", map[string]any{
 			"id": v.ID, "name": v.Name, "payload": mustJSON(v), "updated_at": timePtr(now),
-		}); err != nil {
-			return err
-		}
-		if err := tx.Where("skill_id = ?", v.ID).Delete(&skillFileRow{}).Error; err != nil {
-			return err
-		}
-		for _, file := range files {
-			if err := writeSkillFileRow(tx, v.ID, file, now); err != nil {
-				return err
-			}
-		}
-		return refreshSkillFileRefs(tx, v.ID, now)
+		})
 	})
 }
 
-func writeSkillFileRow(tx *gorm.DB, skillID string, file SkillFileInput, now time.Time) error {
+func validateSkillFileInput(file SkillFileInput) error {
 	if err := domain.ValidateRelativeFilePath(file.Path); err != nil {
 		return err
 	}
 	if int64(len(file.Content)) > domain.SkillFileMaxBytes {
 		return fmt.Errorf("skill 文件 %s 超过 %dMB 限制", file.Path, domain.SkillFileMaxBytes>>20)
 	}
+	return nil
+}
+
+func writeSkillFileRow(tx *gorm.DB, skillID string, file SkillFileInput, now time.Time, storageKey string) error {
+	if err := validateSkillFileInput(file); err != nil {
+		return err
+	}
 	sum := sha256.Sum256(file.Content)
+	var content any = file.Content
+	if storageKey != "" {
+		content = nil
+	}
 	return upsert(tx, "skill_files", map[string]any{
-		"skill_id":   skillID,
-		"path":       file.Path,
-		"content":    file.Content,
-		"size":       int64(len(file.Content)),
-		"sha256":     hex.EncodeToString(sum[:]),
-		"unix_mode":  domain.NormalizeSkillFileMode(file.Mode),
-		"updated_at": &now,
+		"skill_id":    skillID,
+		"path":        file.Path,
+		"content":     content,
+		"size":        int64(len(file.Content)),
+		"sha256":      hex.EncodeToString(sum[:]),
+		"unix_mode":   domain.NormalizeSkillFileMode(file.Mode),
+		"storage_key": storageKey,
+		"updated_at":  &now,
 	})
 }
 
@@ -175,19 +260,33 @@ func (r *CatalogRepo) DeleteSkillFile(skillID, path string) error {
 	if skillID == "" || path == "" {
 		return errors.New("skill id and path are required")
 	}
+	var row skillFileRow
+	if objectstore.Enabled() {
+		_ = r.DB.Select("storage_key").Where("skill_id = ? AND path = ?", skillID, path).Take(&row).Error
+	}
 	now := time.Now().UTC()
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("skill_id = ? AND path = ?", skillID, path).Delete(&skillFileRow{}).Error; err != nil {
 			return err
 		}
 		return refreshSkillFileRefs(tx, skillID, now)
 	})
+	if err != nil {
+		return err
+	}
+	deleteStorageKeys([]string{row.StorageKey})
+	return nil
 }
 
 // DeleteSkillFiles removes every binary file of a skill without touching the
 // payload manifest (used when the whole skill row goes away).
 func (r *CatalogRepo) DeleteSkillFiles(skillID string) error {
-	return r.DB.Where("skill_id = ?", skillID).Delete(&skillFileRow{}).Error
+	keys := skillFileStorageKeys(r.DB, skillID)
+	if err := r.DB.Where("skill_id = ?", skillID).Delete(&skillFileRow{}).Error; err != nil {
+		return err
+	}
+	deleteStorageKeys(keys)
+	return nil
 }
 
 // refreshSkillFileRefs rewrites the fileRefs manifest on the skill payload

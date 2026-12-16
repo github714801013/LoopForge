@@ -3,9 +3,16 @@ package httpapi
 import (
 	"agentflow/internal/domain"
 	"bytes"
+	"context"
 	"encoding/json"
-	"github.com/gin-gonic/gin"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+
+	"github.com/gin-gonic/gin"
 )
 
 func TestSharedConversationForkPreservesOriginalAndVisibility(t *testing.T) {
@@ -250,5 +257,239 @@ func TestEditSharedBranchRejectsDifferentCLIWithoutReplacingMain(t *testing.T) {
 	reopened, _ := h.repo.AssistantSession(a.ID, main.ID)
 	if !reopened.UpdatedAt.Equal(main.UpdatedAt) {
 		t.Fatal("incompatible edit changed the main conversation", reopened)
+	}
+}
+
+func withMessageAttachments(t *testing.T, h *assistantHandlers, owner domain.User, session domain.AssistantSession, attachments []domain.AssistantAttachment) domain.AssistantSession {
+	t.Helper()
+	session.Messages[0].Attachments = attachments
+	if err := h.repo.PutAssistantSession(owner.ID, session); err != nil {
+		t.Fatal(err)
+	}
+	saved, ok := h.repo.AssistantSession(owner.ID, session.ID)
+	if !ok {
+		t.Fatal("session lost after storing attachments")
+	}
+	return saved
+}
+
+func forkSessionAs(t *testing.T, h *assistantHandlers, user domain.User, session domain.AssistantSession, content string) (*httptest.ResponseRecorder, domain.AssistantSession) {
+	t.Helper()
+	body, _ := json.Marshal(gin.H{"messageIndex": 0, "content": content, "updatedAt": session.UpdatedAt})
+	c, rec := workbenchContext(user, "POST", "/", bytes.NewBuffer(body))
+	c.Params = gin.Params{{Key: "id", Value: session.ID}}
+	h.forkSession(c)
+	var branch domain.AssistantSession
+	_ = json.Unmarshal(rec.Body.Bytes(), &branch)
+	return rec, branch
+}
+
+func TestForkCopiesObjectAttachmentsWithoutTouchingOriginal(t *testing.T) {
+	h, a, b, _, s := sharedWorkbenchFixture(t)
+	objects := enableS3WorkbenchAttachments(t, h.repo)
+	ctx := context.Background()
+	data := []byte("fork payload")
+	original, err := saveWorkbenchImage(a.ID, "original.txt", "text/plain", data, "workbench")
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalRow, found, err := h.repo.AssistantAttachmentObject(ctx, a.ID, original.ID)
+	if err != nil || !found {
+		t.Fatalf("original metadata found=%v err=%v", found, err)
+	}
+	s = withMessageAttachments(t, h, a, s, []domain.AssistantAttachment{original})
+
+	rec, branch := forkSessionAs(t, h, b, s, "分支问题")
+	if rec.Code != 201 {
+		t.Fatalf("fork status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if len(branch.Messages) != 1 || len(branch.Messages[0].Attachments) != 1 {
+		t.Fatalf("branch messages=%+v", branch.Messages)
+	}
+	copied := branch.Messages[0].Attachments[0]
+	if copied.ID == original.ID || copied.Name != original.Name || copied.MimeType != original.MimeType || copied.Size != original.Size {
+		t.Fatalf("copied attachment=%+v original=%+v", copied, original)
+	}
+	key := "assistant/" + strconv.FormatInt(b.ID, 10) + "/" + copied.ID + "/content"
+	row, found, err := h.repo.AssistantAttachmentObject(ctx, b.ID, copied.ID)
+	if err != nil || !found || row.StorageKey != key || row.OwnerUserID != b.ID || row.ProjectID != "workbench" || row.SHA256 != originalRow.SHA256 {
+		t.Fatalf("copied metadata=%+v found=%v err=%v want key %s", row, found, err, key)
+	}
+	if _, err := objects.Head(ctx, key); err != nil {
+		t.Fatalf("copied object missing: %v", err)
+	}
+	if rec := downloadWorkbenchFile(t, h, b, copied.ID, ""); rec.Code != 200 || rec.Body.String() != string(data) {
+		t.Fatalf("copied download=%d %q", rec.Code, rec.Body.String())
+	}
+
+	after, found, err := h.repo.AssistantAttachmentObject(ctx, a.ID, original.ID)
+	if err != nil || !found || after.StorageKey != originalRow.StorageKey || after.SHA256 != originalRow.SHA256 {
+		t.Fatalf("original metadata changed=%+v found=%v err=%v", after, found, err)
+	}
+	source, _ := h.repo.AssistantSession(a.ID, s.ID)
+	if len(source.Messages[0].Attachments) != 1 || source.Messages[0].Attachments[0].ID != original.ID {
+		t.Fatalf("original transcript changed=%+v", source.Messages[0].Attachments)
+	}
+	if rec := downloadWorkbenchFile(t, h, a, original.ID, ""); rec.Code != 200 || rec.Body.String() != string(data) {
+		t.Fatalf("original download=%d %q", rec.Code, rec.Body.String())
+	}
+	if !removeWorkbenchAttachment(b.ID, copied.ID) {
+		t.Fatal("copied attachment was not removable")
+	}
+	if _, found, err := h.repo.AssistantAttachmentObject(ctx, b.ID, copied.ID); err != nil || found {
+		t.Fatalf("copied metadata survived removal found=%v err=%v", found, err)
+	}
+	if rec := downloadWorkbenchFile(t, h, a, original.ID, ""); rec.Code != 200 || rec.Body.String() != string(data) {
+		t.Fatalf("removing the copy affected the original: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestEditCopiesForeignObjectAttachments(t *testing.T) {
+	h, a, b, _, s := sharedWorkbenchFixture(t)
+	enableS3WorkbenchAttachments(t, h.repo)
+	ctx := context.Background()
+	data := []byte("edit payload")
+	original, err := saveWorkbenchImage(a.ID, "edit.txt", "text/plain", data, "workbench")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = withMessageAttachments(t, h, a, s, []domain.AssistantAttachment{original})
+
+	body, _ := json.Marshal(gin.H{"messageIndex": 0, "content": "编辑后", "updatedAt": s.UpdatedAt})
+	c, rec := workbenchContext(b, "POST", "/", bytes.NewBuffer(body))
+	c.Params = gin.Params{{Key: "id", Value: s.ID}}
+	h.editSession(c)
+	if rec.Code != 200 {
+		t.Fatalf("edit status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	saved, ok := h.repo.AssistantSession(a.ID, s.ID)
+	if !ok || len(saved.Messages) != 1 || len(saved.Messages[0].Attachments) != 1 {
+		t.Fatalf("edited session=%+v", saved)
+	}
+	copied := saved.Messages[0].Attachments[0]
+	if copied.ID == original.ID {
+		t.Fatalf("edit reused the original attachment id %s", copied.ID)
+	}
+	row, found, err := h.repo.AssistantAttachmentObject(ctx, b.ID, copied.ID)
+	if err != nil || !found || row.StorageKey != "assistant/"+strconv.FormatInt(b.ID, 10)+"/"+copied.ID+"/content" || row.ProjectID != "workbench" {
+		t.Fatalf("edited metadata=%+v found=%v err=%v", row, found, err)
+	}
+	if rec := downloadWorkbenchFile(t, h, b, copied.ID, ""); rec.Code != 200 || rec.Body.String() != string(data) {
+		t.Fatalf("edited download=%d %q", rec.Code, rec.Body.String())
+	}
+	if originalRow, found, err := h.repo.AssistantAttachmentObject(ctx, a.ID, original.ID); err != nil || !found || originalRow.StorageKey == "" {
+		t.Fatalf("original metadata lost=%+v found=%v err=%v", originalRow, found, err)
+	}
+	if rec := downloadWorkbenchFile(t, h, a, original.ID, ""); rec.Code != 200 || rec.Body.String() != string(data) {
+		t.Fatalf("original download=%d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestForkCopiesMixedLegacyAndObjectAttachments(t *testing.T) {
+	h, a, b, _, s := sharedWorkbenchFixture(t)
+	enableS3WorkbenchAttachments(t, h.repo)
+	ctx := context.Background()
+	objectData := []byte("object payload")
+	objectAttachment, err := saveWorkbenchImage(a.ID, "object.txt", "text/plain", objectData, "workbench")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyID := strings.Repeat("5", 32)
+	legacyData := []byte("legacy payload")
+	legacy := workbenchAttachmentRecord{ProjectID: "workbench", AssistantAttachment: domain.AssistantAttachment{ID: legacyID, Name: "legacy.txt", MimeType: "text/plain", Size: int64(len(legacyData))}}
+	dir := workbenchAttachmentDir(a.ID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(legacy)
+	if err := os.WriteFile(filepath.Join(dir, legacyID+".json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, legacyID+".bin"), legacyData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s = withMessageAttachments(t, h, a, s, []domain.AssistantAttachment{legacy.AssistantAttachment, objectAttachment})
+
+	rec, branch := forkSessionAs(t, h, b, s, "混合分支")
+	if rec.Code != 201 {
+		t.Fatalf("fork status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	copied := branch.Messages[0].Attachments
+	if len(copied) != 2 || copied[0].ID == legacyID || copied[1].ID == objectAttachment.ID || copied[0].ID == copied[1].ID {
+		t.Fatalf("copied attachments=%+v", copied)
+	}
+	for i, want := range [][]byte{legacyData, objectData} {
+		row, found, err := h.repo.AssistantAttachmentObject(ctx, b.ID, copied[i].ID)
+		if err != nil || !found || row.StorageKey != "assistant/"+strconv.FormatInt(b.ID, 10)+"/"+copied[i].ID+"/content" {
+			t.Fatalf("copied[%d] metadata=%+v found=%v err=%v", i, row, found, err)
+		}
+		if rec := downloadWorkbenchFile(t, h, b, copied[i].ID, ""); rec.Code != 200 || rec.Body.String() != string(want) {
+			t.Fatalf("copied[%d] download=%d %q", i, rec.Code, rec.Body.String())
+		}
+	}
+	for _, name := range []string{legacyID + ".bin", legacyID + ".json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("legacy source %s removed: %v", name, err)
+		}
+	}
+	if _, found, err := h.repo.AssistantAttachmentObject(ctx, a.ID, objectAttachment.ID); err != nil || !found {
+		t.Fatalf("original object metadata found=%v err=%v", found, err)
+	}
+}
+
+func TestForkRejectsAttachmentFromAnotherProject(t *testing.T) {
+	h, a, b, _, s := sharedWorkbenchFixture(t)
+	enableS3WorkbenchAttachments(t, h.repo)
+	foreign, err := saveWorkbenchImage(a.ID, "foreign.txt", "text/plain", []byte("foreign"), "another-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = withMessageAttachments(t, h, a, s, []domain.AssistantAttachment{foreign})
+
+	rec, _ := forkSessionAs(t, h, b, s, "分支问题")
+	if rec.Code != 400 {
+		t.Fatalf("fork with foreign project status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if _, found, err := h.repo.AssistantAttachmentObject(context.Background(), a.ID, foreign.ID); err != nil || !found {
+		t.Fatalf("source metadata found=%v err=%v", found, err)
+	}
+	if entries, err := os.ReadDir(workbenchAttachmentDir(b.ID)); err == nil && len(entries) != 0 {
+		t.Fatalf("foreign attachment was copied locally: %v", entries)
+	}
+}
+
+func TestForkCopiesLocalAttachmentWithoutObjectStorage(t *testing.T) {
+	h, a, b, _, s := sharedWorkbenchFixture(t)
+	data := []byte("local payload")
+	original, err := saveWorkbenchImage(a.ID, "local.txt", "text/plain", data, "workbench")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = withMessageAttachments(t, h, a, s, []domain.AssistantAttachment{original})
+
+	rec, branch := forkSessionAs(t, h, b, s, "本地分支")
+	if rec.Code != 201 {
+		t.Fatalf("fork status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	copied := branch.Messages[0].Attachments[0]
+	if copied.ID == original.ID {
+		t.Fatalf("fork reused the original attachment id %s", copied.ID)
+	}
+	record, path, err := loadWorkbenchAttachment(b.ID, copied.ID)
+	if err != nil || path == "" || record.ProjectID != "workbench" || record.Name != "local.txt" {
+		t.Fatalf("copied local record=%+v path=%q err=%v", record, path, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("copied local data=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(workbenchAttachmentDir(b.ID), copied.ID+".json")); err != nil {
+		t.Fatalf("copied local metadata missing: %v", err)
+	}
+	_, originalPath, err := loadWorkbenchAttachment(a.ID, original.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(originalPath); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("original local data=%q err=%v", got, err)
 	}
 }

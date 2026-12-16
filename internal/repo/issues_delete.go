@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/objectstore"
 
 	"gorm.io/gorm"
 )
@@ -73,7 +74,14 @@ func (r *IssuesRepo) DeleteIssue(id string) error {
 func (r *IssuesRepo) DeleteIssueAfterRunCleanup(id string, mode IssueDeletionMode) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	objects := objectstore.Current()
+	var keys []string
+	if objects != nil {
+		if err := r.DB.Model(&issueImageRow{}).Where("issue_id = ? AND storage_key <> ''", id).Pluck("storage_key", &keys).Error; err != nil {
+			return err
+		}
+	}
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		ids, err := r.issueDeletionRuns(tx, id, mode)
 		if err != nil {
 			return err
@@ -92,6 +100,11 @@ func (r *IssuesRepo) DeleteIssueAfterRunCleanup(id string, mode IssueDeletionMod
 		}
 		return tx.Where("id = ?", id).Delete(&issueRow{}).Error
 	})
+	if err != nil {
+		return err
+	}
+	deleteIssueImageObjects(objects, keys)
+	return nil
 }
 
 // IssueDeletionBlock explains active work that prevents deleting a requirement.

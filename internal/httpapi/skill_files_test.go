@@ -3,7 +3,10 @@ package httpapi
 import (
 	"archive/zip"
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"mime/multipart"
@@ -15,10 +18,16 @@ import (
 
 	"agentflow/internal/domain"
 	"agentflow/internal/engine"
+	"agentflow/internal/objectstore"
 	"agentflow/internal/repo"
 	"agentflow/internal/runtime"
 	"agentflow/internal/tracker"
 )
+
+func testObjectStorageKey(kind, id, path string, content []byte) string {
+	sum := sha256.Sum256(content)
+	return fmt.Sprintf("loopforge/%s/%s/%x/%s", kind, id, sum[:], path)
+}
 
 func newSkillFileServer(t *testing.T) *repo.Store {
 	t.Helper()
@@ -394,5 +403,139 @@ func TestSkillMdUploadReplacesEntireSet(t *testing.T) {
 	}
 	if _, ok := s.SkillFileContent("md-skill", "scripts/run.sh"); ok {
 		t.Fatal("sibling scripts/run.sh should have been wiped")
+	}
+}
+
+// enableSkillFileStorage 为技能/MCP HTTP 测试配置内存对象存储，结束后恢复为未启用。
+func enableSkillFileStorage(t *testing.T) *objectstore.MemoryStore {
+	t.Helper()
+	objects := objectstore.NewMemoryStore()
+	objectstore.Configure(objectstore.Settings{Store: objects, Prefix: "loopforge/"})
+	t.Cleanup(func() { objectstore.Configure(objectstore.Settings{}) })
+	return objects
+}
+
+type storedSkillFileRow struct {
+	Path       string
+	Content    []byte
+	Size       int64
+	SHA256     string
+	StorageKey string
+}
+
+func TestSkillFileUploadUsesObjectStorage(t *testing.T) {
+	s := newSkillFileServer(t)
+	if err := s.PutSkill(domain.SkillDefinition{ID: "s3-http-skill", Name: "S3", ProjectID: "platform", Content: "# s3"}); err != nil {
+		t.Fatal(err)
+	}
+	objects := enableSkillFileStorage(t)
+	ctx := context.Background()
+	h := skillFileHandler(t, s)
+
+	rec := requestMultipart(t, h, http.MethodPost, "/api/skills/s3-http-skill/files", func(w *multipart.Writer) {
+		addFilePartWithPath(w, "assets/logo.png", []byte{0x89, 0x50, 0x4e, 0x47})
+		addFilePartWithPath(w, "docs/readme.md", []byte("readme"))
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload status %d: %s", rec.Code, rec.Body.String())
+	}
+	if refs := decodeSkillResponse(t, rec).FileRefs; len(refs) != 2 {
+		t.Fatalf("manifest=%#v", refs)
+	}
+	var rows []storedSkillFileRow
+	if err := s.DB.Table("skill_files").Where("skill_id = ?", "s3-http-skill").Order("path").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows=%#v", rows)
+	}
+	for _, row := range rows {
+		if row.StorageKey != fmt.Sprintf("loopforge/skills/s3-http-skill/%s/%s", row.SHA256, row.Path) {
+			t.Fatalf("storage key=%q for %s", row.StorageKey, row.Path)
+		}
+		if len(row.Content) != 0 {
+			t.Fatalf("row %s still carries DB content", row.Path)
+		}
+		if head, err := objects.Head(ctx, row.StorageKey); err != nil || head.Size != row.Size || head.SHA256 != row.SHA256 {
+			t.Fatalf("object %s metadata %#v err=%v", row.Path, head, err)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/skills/s3-http-skill/files/assets/logo.png", nil)
+	dl := httptest.NewRecorder()
+	h.ServeHTTP(dl, req)
+	if dl.Code != http.StatusOK || !bytes.Equal(dl.Body.Bytes(), []byte{0x89, 0x50, 0x4e, 0x47}) {
+		t.Fatalf("download status %d body %v", dl.Code, dl.Body.Bytes())
+	}
+
+	// 替换会删除旧对象并能读取新对象。
+	rec = requestMultipart(t, h, http.MethodPost, "/api/skills/s3-http-skill/files", func(w *multipart.Writer) {
+		addFilePartWithPath(w, "b/only.txt", []byte("second"))
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("replace status %d: %s", rec.Code, rec.Body.String())
+	}
+	for _, key := range []string{
+		testObjectStorageKey("skills", "s3-http-skill", "assets/logo.png", []byte{0x89, 0x50, 0x4e, 0x47}),
+		testObjectStorageKey("skills", "s3-http-skill", "docs/readme.md", []byte("readme")),
+	} {
+		if _, err := objects.Head(ctx, key); !errors.Is(err, objectstore.ErrNotFound) {
+			t.Fatalf("replaced object %s still exists: %v", key, err)
+		}
+	}
+	newKey := testObjectStorageKey("skills", "s3-http-skill", "only.txt", []byte("second"))
+	if _, err := objects.Head(ctx, newKey); err != nil {
+		t.Fatalf("new object missing: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/skills/s3-http-skill/files/only.txt", nil)
+	dl = httptest.NewRecorder()
+	h.ServeHTTP(dl, req)
+	if dl.Code != http.StatusOK || dl.Body.String() != "second" {
+		t.Fatalf("replaced download status %d body %q", dl.Code, dl.Body.String())
+	}
+}
+
+func TestSkillFileDeleteUsesObjectStorage(t *testing.T) {
+	s := newSkillFileServer(t)
+	if err := s.PutSkill(domain.SkillDefinition{ID: "s3-del-skill", Name: "S3 del", ProjectID: "platform", Content: "# s3"}); err != nil {
+		t.Fatal(err)
+	}
+	objects := enableSkillFileStorage(t)
+	ctx := context.Background()
+	h := skillFileHandler(t, s)
+
+	rec := requestMultipart(t, h, http.MethodPost, "/api/skills/s3-del-skill/files", func(w *multipart.Writer) {
+		addFilePartWithPath(w, "a.txt", []byte("a"))
+		addFilePartWithPath(w, "b.txt", []byte("b"))
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload status %d: %s", rec.Code, rec.Body.String())
+	}
+	req := httptest.NewRequest(http.MethodDelete, "/api/skills/s3-del-skill/files/a.txt", nil)
+	del := httptest.NewRecorder()
+	h.ServeHTTP(del, req)
+	if del.Code != http.StatusOK {
+		t.Fatalf("delete status %d: %s", del.Code, del.Body.String())
+	}
+	if _, err := objects.Head(ctx, testObjectStorageKey("skills", "s3-del-skill", "a.txt", []byte("a"))); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("deleted object still exists: %v", err)
+	}
+	bKey := testObjectStorageKey("skills", "s3-del-skill", "b.txt", []byte("b"))
+	if _, err := objects.Head(ctx, bKey); err != nil {
+		t.Fatalf("sibling object removed: %v", err)
+	}
+
+	// 对象存储启用时大小限制保持不变。
+	const maxFileBytes = 10 << 20
+	rec = requestMultipart(t, h, http.MethodPost, "/api/skills/s3-del-skill/files", func(w *multipart.Writer) {
+		addFilePartWithPath(w, "big.txt", bytes.Repeat([]byte("x"), maxFileBytes+1))
+	})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "10MB") {
+		t.Fatalf("per-file limit not enforced: %d %s", rec.Code, rec.Body.String())
+	}
+	if refs := s.SkillFileRefs("s3-del-skill"); len(refs) != 1 || refs[0].Path != "b.txt" {
+		t.Fatalf("rejected upload changed the file set: %#v", refs)
+	}
+	if _, err := objects.Head(ctx, bKey); err != nil {
+		t.Fatalf("sibling object lost after rejected upload: %v", err)
 	}
 }

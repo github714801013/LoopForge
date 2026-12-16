@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/objectstore"
 	"agentflow/internal/observability"
 
 	"github.com/go-sql-driver/mysql"
@@ -1371,7 +1373,13 @@ func clipUTF8Column(s string, maxBytes int) string {
 // releases a slot, so no admission lock is needed; the row lock and status
 // re-check keep a queued run from being promoted mid-delete.
 func (r *RunsRepo) DeleteRun(id string) error {
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	var keys []string
+	if err := r.DB.Model(&runArtifactBlobRow{}).Where("run_id = ? AND storage_key <> ''", id).
+		Pluck("storage_key", &keys).Error; err != nil {
+		return fmt.Errorf("runs delete %s: %w", id, err)
+	}
+	objects := objectstore.Current()
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		row, err := r.takeRunForUpdate(tx, id)
 		if err != nil {
 			return err
@@ -1395,6 +1403,17 @@ func (r *RunsRepo) DeleteRun(id string) error {
 		}
 		return tx.Where("id = ?", id).Delete(&runRow{}).Error
 	})
+	if err != nil {
+		return err
+	}
+	if objects != nil {
+		for _, key := range keys {
+			if err := objects.Delete(context.Background(), key); err != nil && !errors.Is(err, objectstore.ErrNotFound) {
+				log.Printf("runs delete %s: remove artifact object %s: %v", id, key, err)
+			}
+		}
+	}
+	return nil
 }
 
 // ---------- Run leases ----------

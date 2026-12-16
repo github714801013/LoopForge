@@ -7,7 +7,6 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
-	"os"
 	"strings"
 	"sync"
 
@@ -31,7 +30,7 @@ type attachmentThumbnailCache struct {
 	}
 }
 
-func (h *assistantHandlers) attachmentThumbnail(owner int64, id string, file *os.File, size int64) []byte {
+func (h *assistantHandlers) attachmentThumbnail(owner int64, id string, file io.ReaderAt, size int64) []byte {
 	// Files are immutable. Use their owner-scoped IDs as keys, and only
 	// consult this cache after checking access and opening the original.
 	cache := &h.attachmentThumbnails[id[0]%2]

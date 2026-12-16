@@ -3,6 +3,7 @@ package httpapi
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"agentflow/internal/attachmentstore"
 	"agentflow/internal/domain"
 	"agentflow/internal/locale"
 	"agentflow/internal/runtime"
@@ -37,6 +39,7 @@ var errWorkbenchReferenceUnavailable = errors.New("引用对象不存在或不�
 type workbenchAttachmentRecord struct {
 	domain.AssistantAttachment
 	ProjectID string `json:"projectId"`
+	SHA256    string `json:"sha256,omitempty"`
 }
 
 // Open legacy projects retain the room membership policy. Private projects
@@ -820,6 +823,9 @@ func stripLocalMediaPaths(message string) string {
 }
 
 func saveWorkbenchImage(userID int64, name, mime string, data []byte, projectIDs ...string) (domain.AssistantAttachment, error) {
+	if attachmentstore.Enabled() {
+		return saveWorkbenchAttachment(userID, name, mime, data, projectIDs...)
+	}
 	token := make([]byte, 16)
 	if _, err := rand.Read(token); err != nil {
 		return domain.AssistantAttachment{}, err
@@ -1316,6 +1322,13 @@ func loadWorkbenchAttachment(userID int64, id string) (workbenchAttachmentRecord
 	if !validWorkbenchAttachmentID(id) {
 		return record, "", os.ErrNotExist
 	}
+	object, found, err := attachmentstore.Lookup(context.Background(), userID, id)
+	if err != nil {
+		return record, "", err
+	}
+	if found {
+		return workbenchRecordFromObject(object), "", nil
+	}
 	dir := workbenchAttachmentDir(userID)
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -1334,10 +1347,14 @@ func loadWorkbenchAttachment(userID int64, id string) (workbenchAttachmentRecord
 	return record, filepath.Join(dir, id+".bin"), nil
 }
 
-func openWorkbenchAttachment(userID int64, id string) (workbenchAttachmentRecord, *os.File, error) {
+func openWorkbenchAttachment(userID int64, id string) (workbenchAttachmentRecord, attachmentstore.File, error) {
 	record, path, err := loadWorkbenchAttachment(userID, id)
 	if err != nil {
 		return record, nil, err
+	}
+	if path == "" {
+		_, file, err := attachmentstore.Open(context.Background(), userID, id)
+		return record, file, err
 	}
 	file, err := os.OpenInRoot(workbenchAttachmentDir(userID), filepath.Base(path))
 	return record, file, err
@@ -1351,12 +1368,19 @@ func removeWorkbenchAttachment(userID int64, id string) bool {
 	if userID <= 0 || !validWorkbenchAttachmentID(id) {
 		return false
 	}
+	removed, err := attachmentstore.Remove(context.Background(), userID, id)
+	if err != nil {
+		log.Printf("remove attachment %s of user %d: %v", id, userID, err)
+		return false
+	}
+	if removed {
+		return true
+	}
 	root, err := os.OpenRoot(workbenchAttachmentDir(userID))
 	if err != nil {
 		return false
 	}
 	defer root.Close()
-	removed := false
 	for _, name := range []string{id + ".bin", id + ".json"} {
 		if err := root.Remove(name); err == nil {
 			removed = true
@@ -1405,30 +1429,15 @@ func (h *assistantHandlers) uploadAttachment(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "不能上传空文件"})
 		return
 	}
-	token := make([]byte, 16)
-	if _, err = rand.Read(token); err != nil {
-		c.JSON(500, gin.H{"error": "创建附件失败"})
-		return
-	}
-	id := hex.EncodeToString(token)
 	if len(name) > 240 {
 		name = name[:240]
 	}
-	record := workbenchAttachmentRecord{AssistantAttachment: domain.AssistantAttachment{ID: id, Name: name, MimeType: http.DetectContentType(data), Size: int64(len(data))}, ProjectID: project}
-	dir := workbenchAttachmentDir(u.ID)
-	if err = os.MkdirAll(dir, 0700); err == nil {
-		err = os.WriteFile(filepath.Join(dir, id+".bin"), data, 0600)
-	}
-	raw, _ := json.Marshal(record)
-	if err == nil {
-		err = os.WriteFile(filepath.Join(dir, id+".json"), raw, 0600)
-	}
+	saved, err := saveWorkbenchImage(u.ID, name, http.DetectContentType(data), data, project)
 	if err != nil {
-		os.Remove(filepath.Join(dir, id+".bin"))
 		c.JSON(500, gin.H{"error": "保存附件失败"})
 		return
 	}
-	c.JSON(201, record.AssistantAttachment)
+	c.JSON(201, saved)
 }
 
 // transcriptAttachmentOwner reports who uploaded attachmentID according to the
@@ -1503,6 +1512,9 @@ func (h *assistantHandlers) downloadAttachment(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "附件不存在"})
 		return
 	}
+	if record.SHA256 != "" {
+		c.Header("ETag", `"`+record.SHA256+`"`)
+	}
 	c.Header("X-Content-Type-Options", "nosniff")
 	if assistantImageMIME(record.MimeType) {
 		// IDs are immutable. Revalidate access before permitting a browser to reuse either representation.
@@ -1522,7 +1534,19 @@ func (h *assistantHandlers) downloadAttachment(c *gin.Context) {
 				http.ServeContent(c.Writer, req, "", info.ModTime(), bytes.NewReader(nil))
 				return
 			}
-			thumb := h.attachmentThumbnail(ownerID, id, file, info.Size())
+			var reader io.ReaderAt
+			if local, ok := file.(*os.File); ok {
+				reader = local
+			} else {
+				data, readErr := io.ReadAll(io.LimitReader(file, workbenchAttachmentLimit+1))
+				if readErr == nil && len(data) <= workbenchAttachmentLimit {
+					reader = bytes.NewReader(data)
+				}
+			}
+			var thumb []byte
+			if reader != nil {
+				thumb = h.attachmentThumbnail(ownerID, id, reader, info.Size())
+			}
 			if len(thumb) != 0 {
 				c.Header("ETag", thumbTag)
 				c.Header("Content-Type", http.DetectContentType(thumb))
