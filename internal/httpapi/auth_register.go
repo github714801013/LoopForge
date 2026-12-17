@@ -88,8 +88,9 @@ func (h *authHandlers) authRegister(c *gin.Context) {
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
 	var input struct {
-		Login    string `json:"login"`
-		Password string `json:"password"`
+		Login       string `json:"login"`
+		Password    string `json:"password"`
+		ChineseName string `json:"chineseName"`
 	}
 	if c.ShouldBindJSON(&input) != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid registration request"})
@@ -102,6 +103,11 @@ func (h *authHandlers) authRegister(c *gin.Context) {
 	}
 	if len(input.Password) < repo.MinPasswordLength || len(input.Password) > repo.MaxPasswordLength {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("密码需 %d–%d 个字符", repo.MinPasswordLength, repo.MaxPasswordLength)})
+		return
+	}
+	chineseName, err := normalizeChineseName(input.ChineseName)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	// Only a valid request reaches the accounts, so only it spends the shared
@@ -127,7 +133,7 @@ func (h *authHandlers) authRegister(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "该用户名是已配置的平台管理员，请由运维用账号命令创建，不能在浏览器中注册"})
 		return
 	}
-	u, err := h.repo.CreateLocalAccount(input.Login, input.Password, first)
+	u, err := h.repo.CreateLocalAccountWithChineseName(input.Login, input.Password, chineseName, first)
 	if err == nil && !first {
 		h.joinWelcomeProject(u.ID)
 	}

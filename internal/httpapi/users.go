@@ -26,6 +26,48 @@ func (h *usersHandlers) users(c *gin.Context) {
 	c.JSON(http.StatusOK, domain.PublicUsers(h.repo.Users()))
 }
 
+// updateProfile 允许当前登录用户修改自己的中文名；留空回退登录名。
+func (h *usersHandlers) updateProfile(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		c.JSON(http.StatusBadRequest, map[string]string{"error": "valid user id is required"})
+		return
+	}
+	current, ok := h.requestUser(c.Request, false)
+	if !ok || current.ID != id {
+		c.JSON(http.StatusForbidden, map[string]string{"error": "只能修改当前登录用户的资料"})
+		return
+	}
+	if !requireWriteOrigin(c) {
+		return
+	}
+	var input struct {
+		ChineseName *string `json:"chineseName"`
+	}
+	if err := decodeProfileJSON(c, &input); err != nil {
+		c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if input.ChineseName == nil {
+		c.JSON(http.StatusBadRequest, map[string]string{"error": "chineseName is required"})
+		return
+	}
+	name, err := normalizeChineseName(*input.ChineseName)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if name == "" {
+		name = current.LoginName
+	}
+	saved, err := h.repo.UpdateUserChineseName(id, name)
+	if err != nil {
+		respond(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, domain.PublicUser(saved))
+}
+
 func (h *usersHandlers) user(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {

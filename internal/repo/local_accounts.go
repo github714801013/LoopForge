@@ -4,6 +4,7 @@ import (
 	"agentflow/internal/domain"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -126,13 +127,23 @@ func (r *UsersRepo) ListPlatformAccounts() ([]PlatformAccount, error) {
 // CreateLocalAccount registers a new password account; it never takes over an
 // existing user row.
 func (r *UsersRepo) CreateLocalAccount(login, password string, admin bool) (domain.User, error) {
+	return r.CreateLocalAccountWithChineseName(login, password, login, admin)
+}
+
+// CreateLocalAccountWithChineseName 在创建账号的同一步写入中文名；中文名留空
+// 时回退登录名，避免先建号再改中文名留下半成品。
+func (r *UsersRepo) CreateLocalAccountWithChineseName(login, password, chineseName string, admin bool) (domain.User, error) {
 	if len(password) < MinPasswordLength || len(password) > MaxPasswordLength {
 		return domain.User{}, errPasswordLength
 	}
 	if _, exists := r.UserByLoginName(login); exists {
 		return domain.User{}, ErrLoginTaken
 	}
-	if err := r.PutUser(domain.User{LoginName: login, ChineseName: login}); err != nil {
+	chineseName = strings.TrimSpace(chineseName)
+	if chineseName == "" {
+		chineseName = login
+	}
+	if err := r.PutUser(domain.User{LoginName: login, ChineseName: chineseName}); err != nil {
 		return domain.User{}, err
 	}
 	u, ok := r.UserByLoginName(login)

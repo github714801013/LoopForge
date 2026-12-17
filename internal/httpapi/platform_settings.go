@@ -156,6 +156,65 @@ func (h *usersHandlers) resetPlatformAccountPassword(c *gin.Context) {
 	c.JSON(http.StatusOK, account)
 }
 
+// updatePlatformAccountProfile 由平台管理员编辑成员中文名；新密码非空时同时
+// 重置本地密码。两项全部校验通过后才写入数据库。
+func (h *usersHandlers) updatePlatformAccountProfile(c *gin.Context) {
+	if !h.platformAdminWrite(c) {
+		return
+	}
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid user id is required"})
+		return
+	}
+	var input struct {
+		ChineseName *string `json:"chineseName"`
+		Password    string  `json:"password"`
+	}
+	if err := decodeProfileJSON(c, &input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if input.ChineseName == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "chineseName is required"})
+		return
+	}
+	lang := locale.Request(c.Request)
+	account := h.platformAccount(id)
+	if account.LoginName == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": lang.Text("账号不存在", "Account not found.")})
+		return
+	}
+	name, err := normalizeChineseName(*input.ChineseName)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if name == "" {
+		name = account.LoginName
+	}
+	if input.Password != "" {
+		if !validAccountPassword(c, input.Password) {
+			return
+		}
+		if !account.Password {
+			c.JSON(http.StatusBadRequest, gin.H{"error": lang.Text("该账号不是用户名密码账号（例如通过 GitHub 登录），不能在这里设置密码", "This account does not use password sign-in (for example, it signs in via GitHub), so a password cannot be set here.")})
+			return
+		}
+	}
+	if _, err := h.repo.UpdateUserChineseName(id, name); err != nil {
+		respond(c, err)
+		return
+	}
+	if input.Password != "" {
+		if err := h.repo.SetLocalPassword(id, input.Password); err != nil {
+			respond(c, err)
+			return
+		}
+	}
+	c.JSON(http.StatusOK, h.platformAccount(id))
+}
+
 // setPlatformAccountDisabled 停用 or 启用 an account. A disabled account
 // cannot sign in and its sessions and API tokens stop working at once; its
 // data is kept. Administrators cannot disable themselves or the last
