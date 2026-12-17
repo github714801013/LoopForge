@@ -18,10 +18,21 @@ function authErrorMessage(status, payload, creating) {
   return payload?.error || t('操作失败', 'Request failed');
 }
 
+const CHINESE_NAME_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+function chineseNameError(raw) {
+  const name = String(raw ?? '').trim();
+  if (!name) return '';
+  if ([...name].length > 32 || CHINESE_NAME_CONTROL.test(name)) {
+    return t('中文名需为 1–32 个字符，请勿包含换行或控制字符，请修改后重试', 'Chinese name must be 1–32 characters and must not contain line breaks or control characters. Please try again.');
+  }
+  return '';
+}
+
 function render() {
   const creating = mode !== 'login';
   $('loginSubtitle').textContent = mode === 'setup' ? t('创建管理员账号', 'Create the administrator account') : creating ? t('创建你的账号', 'Create your account') : t('登录你的交付工作台', 'Sign in to your delivery workspace');
   $('setupNotice').hidden = mode !== 'setup';
+  $('chineseNameField').hidden = !creating;
   $('confirmField').hidden = !creating;
   $('passwordRule').hidden = !creating;
   $('loginForm').elements.confirm.required = creating;
@@ -85,12 +96,23 @@ $('loginForm').onsubmit = async event => {
     error.textContent = t('两次输入的密码不一致', 'Passwords do not match');
     return;
   }
+  const chineseName = creating ? form.elements.chineseName.value.trim() : '';
+  if (creating) {
+    const message = chineseNameError(chineseName);
+    if (message) {
+      error.textContent = message;
+      form.elements.chineseName.focus();
+      return;
+    }
+  }
   button.disabled = true;
   error.textContent = '';
   try {
+    const requestBody = {login: form.elements.login.value.trim(), password: form.elements.password.value};
+    if (creating) requestBody.chineseName = chineseName;
     const response = await fetch(creating ? '/api/auth/register' : '/api/auth/password', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({login: form.elements.login.value.trim(), password: form.elements.password.value}),
+      body: JSON.stringify(requestBody),
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(authErrorMessage(response.status, payload, creating));

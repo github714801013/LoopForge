@@ -1740,6 +1740,26 @@ async function refreshGongfengGrant(){
   await refreshGitTokenStatus();
 }
 
+const CHINESE_NAME_RULE_ERROR=()=>lfT('中文名需为 1–32 个字符，请勿包含换行或控制字符，请修改后重试','Chinese name must be 1–32 characters and must not contain line breaks or control characters. Please try again.');
+const CHINESE_NAME_CONTROL=/[\u0000-\u001f\u007f-\u009f]/;
+function chineseNameError(raw){
+  const name=String(raw??'').trim();
+  if(!name)return '';
+  if([...name].length>32||CHINESE_NAME_CONTROL.test(name))return CHINESE_NAME_RULE_ERROR();
+  return '';
+}
+function personalAccountHTML(user,editingName){
+  const name=user.chineseName||user.loginName||userDisplay(user);
+  const login=user.loginName?`<small>${escapeHTML(user.loginName)}</small>`:'';
+  const summary=`<span class="credential-avatar">${userAvatarHTML(user,150)}</span><div class="personal-account-info" data-i18n-skip><b>${escapeHTML(name)}</b>${login}</div>`;
+  if(!editingName)return `${summary}<button type="button" class="button ghost small personal-account-edit" id="personalEditNameBtn">${lfT('修改中文名','Change Chinese name')}</button>`;
+  return `${summary}<form class="personal-account-form" id="personalProfileForm" novalidate>
+    <div class="personal-account-field"><label for="personalChineseName">${lfT('中文名','Chinese name')}</label><input id="personalChineseName" name="chineseName" maxlength="32" autocomplete="name" spellcheck="false" placeholder="${lfT('留空则使用登录名','Leave blank to use your login name')}" value="${escapeHTML(user.chineseName||'')}"></div>
+    <p class="personal-account-error" id="personalProfileError" role="alert" hidden></p>
+    <div class="personal-account-actions"><button type="submit" class="button primary small">${lfT('保存','Save')}</button><button type="button" class="button ghost small" id="personalProfileCancel">${lfT('取消','Cancel')}</button></div>
+  </form>`;
+}
+
 async function renderPersonalSettings(){
   const host=$('#personalSettingsContent');if(!host)return;
   const account=$('#personalSettingsAccount');
@@ -1762,9 +1782,41 @@ async function renderPersonalSettings(){
   }
   if(credentialWizard)closeCredentialWizard(true);
   if(account){
-    const name=user.chineseName||user.loginName||userDisplay(user);
-    const login=user.loginName&&user.loginName!==name?`<small>${escapeHTML(user.loginName)}</small>`:'';
-    account.innerHTML=`<span class="credential-avatar">${userAvatarHTML(user,150)}</span><div><b>${escapeHTML(name)}</b>${login}</div>`;
+    let personalEditingName=false;
+    const renderAccount=()=>{
+      const current=state.currentUser;if(!current)return;
+      account.classList.toggle('is-editing',personalEditingName);
+      account.innerHTML=personalAccountHTML(current,personalEditingName);
+      const editBtn=account.querySelector('#personalEditNameBtn');
+      if(editBtn)editBtn.onclick=()=>{personalEditingName=true;renderAccount();account.querySelector('#personalChineseName')?.focus()};
+      const form=account.querySelector('#personalProfileForm');if(!form)return;
+      const input=form.querySelector('#personalChineseName'),error=form.querySelector('#personalProfileError');
+      const setInvalid=invalid=>{if(!input)return;input.classList.toggle('is-invalid',invalid);if(invalid)input.setAttribute('aria-invalid','true');else input.removeAttribute('aria-invalid')};
+      const showError=message=>{if(!error)return;error.textContent=message;error.hidden=!message};
+      if(input)input.oninput=()=>{if(input.classList.contains('is-invalid')){setInvalid(false);showError('')}};
+      const cancel=form.querySelector('#personalProfileCancel');
+      if(cancel)cancel.onclick=()=>{personalEditingName=false;renderAccount();account.querySelector('#personalEditNameBtn')?.focus()};
+      form.onsubmit=async event=>{
+        event.preventDefault();
+        const value=String(input?.value||'').trim();
+        const message=chineseNameError(value);
+        if(message){showError(message);setInvalid(true);input?.focus();return}
+        setInvalid(false);showError('');
+        form.querySelectorAll('button').forEach(btn=>btn.disabled=true);
+        try{
+          const saved=await api(`/api/users/${encodeURIComponent(current.id)}/profile`,{method:'PUT',body:JSON.stringify({chineseName:value})});
+          state.currentUser={...state.currentUser,...saved,isGuest:false};
+          if(Array.isArray(state.data?.users))state.data.users=state.data.users.map(u=>Number(u.id)===Number(saved.id)?{...u,...saved}:u);
+          personalEditingName=false;renderAccount();renderUserBadge();
+          toast(lfT('中文名已保存','Chinese name saved'),'ok');
+        }catch(err){
+          const failure=err.message||lfT('保存失败，请重试','Save failed. Please try again.');
+          showError(failure);setInvalid(/中文名|1–32/.test(failure));
+          form.querySelectorAll('button').forEach(btn=>btn.disabled=false);
+        }
+      };
+    };
+    renderAccount();
   }
   host.innerHTML='<section class="credential-panel is-entering" id="credentialPanel"></section>';
   const panel=host.querySelector('#credentialPanel');
@@ -2062,10 +2114,20 @@ function platformAccountCreatedHTML(action,login,password){
   return `<div class="platform-note is-ok"><span>${text}</span><button type="button" class="button ghost small" data-copy-login>复制登录信息</button></div>`;
 }
 const platformPasswordTooShort=()=>lfT(`密码至少 ${PLATFORM_ACCOUNT_PASSWORD_MIN} 位`,`The password needs at least ${PLATFORM_ACCOUNT_PASSWORD_MIN} characters`);
+function platformAccountEditorHTML(a){
+  const id=Number(a.userId);
+  const passwordField=a.password?`<div class="platform-field platform-account-field"><label for="platformNewPassword-${id}">${lfT('新密码','New password')}</label><div class="platform-account-password-row"><input id="platformNewPassword-${id}" name="password" type="password" maxlength="72" autocomplete="new-password" spellcheck="false" placeholder="${lfT('留空则不修改，至少 6 位','Leave blank to keep the current password (min 6 characters)')}"><button type="button" class="button ghost small" data-reset-generate>${lfT('随机','Generate')}</button></div></div>`:'';
+  return `<form class="platform-account-reset" data-reset-form="${id}" novalidate>
+    <div class="platform-field platform-account-field"><label for="platformChineseName-${id}">${lfT('中文名','Chinese name')}</label><input id="platformChineseName-${id}" name="chineseName" value="${escapeHTML(a.chineseName||'')}" maxlength="32" autocomplete="off" spellcheck="false" placeholder="${lfT('留空则使用登录名','Leave blank to use your login name')}"></div>
+    ${passwordField}
+    <p class="platform-account-error" data-reset-error role="alert" hidden></p>
+    <div class="platform-account-reset-actions"><button type="submit" class="button primary small">${lfT('保存','Save')}</button><button type="button" class="button ghost small" data-reset-cancel>${lfT('取消','Cancel')}</button></div>
+  </form>`;
+}
 async function loadPlatformAccounts(host){
   const card=host.querySelector('#platformAccountsCard');if(!card)return;
   const list=card.querySelector('#platformAccountList'),form=card.querySelector('#platformAccountForm'),created=card.querySelector('[data-account-created]'),search=card.querySelector('[data-account-search]');
-  let accounts=[],query='',resetting=null;
+  let accounts=[],query='',editingId=null;
   const platformAccountDisabledTitle=a=>{const at=a.disabledAt?new Date(a.disabledAt):null,when=at&&!isNaN(at)?at.toLocaleString():'';return lfT(`${when?when+' ':''}${a.disabledBy?'由 '+a.disabledBy+' ':''}停用，不能登录`,`Disabled${when?' on '+when:''}${a.disabledBy?' by '+a.disabledBy:''}; cannot sign in`)};
   const showCreated=(action,login,password)=>{
     created.innerHTML=platformAccountCreatedHTML(action,login,password);created.hidden=false;
@@ -2080,34 +2142,75 @@ async function loadPlatformAccounts(host){
     list.innerHTML=rows.map(a=>{
       const name=a.chineseName&&a.chineseName.toLowerCase()!==String(a.loginName).toLowerCase()?`${a.loginName}(${a.chineseName})`:a.loginName;
       const badges=[a.disabled?`<span class="platform-source-badge source-disabled" title="${escapeHTML(platformAccountDisabledTitle(a))}">已停用</span>`:'',a.admin?'<span class="platform-source-badge source-builtin">平台管理员</span>':'',a.password?'<span class="platform-source-badge source-default">用户名密码</span>':'<span class="platform-source-badge source-default">GitHub / 网关登录</span>'].join('');
-      const editing=resetting===a.userId&&!a.disabled;
+      const editing=editingId===a.userId&&!a.disabled;
       const self=state.currentUser&&(Number(state.currentUser.id)===Number(a.userId)||state.currentUser.loginName===a.loginName);
       const toggle=a.disabled?`<button type="button" class="button ghost small" data-enable-account="${Number(a.userId)}">启用</button>`
         :self?'':`<button type="button" class="button danger-outline small" data-disable-account="${Number(a.userId)}">停用</button>`;
+      const actions=a.disabled?toggle:editing?platformAccountEditorHTML(a):`<button type="button" class="button ghost small" data-reset-account="${Number(a.userId)}">${lfT('编辑','Edit')}</button>${toggle}`;
       return `<div class="platform-admin-row platform-account-row${a.disabled?' is-disabled':''}" data-account-row="${Number(a.userId)}">
         <div class="platform-admin-user">
           <div class="platform-admin-avatar">${userAvatarHTML(a.loginName,100)}</div>
           <div class="platform-admin-info"><span class="platform-admin-name" data-i18n-skip>${escapeHTML(name)}</span><div class="platform-admin-meta">${badges}</div></div>
         </div>
-        <div class="platform-admin-actions">${a.disabled?'':a.password?(editing?`<form class="platform-account-reset" data-reset-form="${Number(a.userId)}"><input name="password" placeholder="新密码，至少 6 位" aria-label="新密码" maxlength="72" autocomplete="new-password" spellcheck="false"><button type="button" class="button ghost small" data-reset-generate>随机</button><button type="submit" class="button primary small">确认重置</button><button type="button" class="button ghost small" data-reset-cancel>取消</button></form>`:`<button type="button" class="button ghost small" data-reset-account="${Number(a.userId)}">重置密码</button>`):'<span class="platform-locked-tag" title="通过 GitHub 或网关登录的账号没有平台密码">无平台密码</span>'}${editing?'':toggle}</div>
+        <div class="platform-admin-actions">${actions}</div>
       </div>`;
     }).join('');
-    list.querySelectorAll('[data-reset-account]').forEach(btn=>btn.onclick=()=>{resetting=Number(btn.dataset.resetAccount);render();list.querySelector('[data-reset-form] input')?.focus()});
+    list.querySelectorAll('[data-reset-account]').forEach(btn=>btn.onclick=()=>{editingId=Number(btn.dataset.resetAccount);render();list.querySelector('[data-reset-form] input[name="chineseName"]')?.focus()});
     list.querySelectorAll('[data-disable-account],[data-enable-account]').forEach(btn=>btn.onclick=()=>setDisabled(Number(btn.dataset.disableAccount||btn.dataset.enableAccount),!!btn.dataset.disableAccount,btn));
-    const resetForm=list.querySelector('[data-reset-form]');
-    if(resetForm){
-      resetForm.querySelector('[data-reset-cancel]').onclick=()=>{resetting=null;render()};
-      resetForm.querySelector('[data-reset-generate]').onclick=()=>{resetForm.elements.password.value=platformRandomPassword()};
-      resetForm.onsubmit=async e=>{
-        e.preventDefault();
-        const password=resetForm.elements.password.value;
-        if(password.length<PLATFORM_ACCOUNT_PASSWORD_MIN)return toast(platformPasswordTooShort(),'err');
-        const account=accounts.find(a=>a.userId===resetting);
-        resetForm.querySelectorAll('button').forEach(b=>b.disabled=true);
+    const editForm=list.querySelector('[data-reset-form]');
+    if(editForm){
+      const account=accounts.find(a=>Number(a.userId)===Number(editingId));
+      const chineseInput=editForm.querySelector('input[name="chineseName"]');
+      const passwordInput=editForm.querySelector('input[name="password"]');
+      const errorEl=editForm.querySelector('[data-reset-error]');
+      const cancelBtn=editForm.querySelector('[data-reset-cancel]');
+      const generateBtn=editForm.querySelector('[data-reset-generate]');
+      const setInvalid=(field,invalid)=>{if(!field)return;field.classList.toggle('is-invalid',invalid);if(invalid)field.setAttribute('aria-invalid','true');else field.removeAttribute('aria-invalid')};
+      const showError=message=>{if(!errorEl)return;errorEl.textContent=message;errorEl.hidden=!message};
+      const clearError=()=>{setInvalid(chineseInput,false);setInvalid(passwordInput,false);showError('')};
+      if(chineseInput)chineseInput.oninput=clearError;
+      if(passwordInput)passwordInput.oninput=clearError;
+      if(cancelBtn)cancelBtn.onclick=()=>{const id=editingId;editingId=null;render();list.querySelector(`[data-reset-account="${id}"]`)?.focus()};
+      if(generateBtn)generateBtn.onclick=()=>{if(passwordInput)passwordInput.value=platformRandomPassword()};
+      editForm.onsubmit=async event=>{
+        event.preventDefault();
+        const chineseName=String(chineseInput?.value||'').trim();
+        const newPassword=passwordInput?passwordInput.value:'';
+        const nameError=chineseNameError(chineseName);
+        if(nameError){showError(nameError);setInvalid(chineseInput,true);chineseInput?.focus();return}
+        if(newPassword&&newPassword.length<PLATFORM_ACCOUNT_PASSWORD_MIN){
+          const message=platformPasswordTooShort();
+          showError(message);setInvalid(chineseInput,false);setInvalid(passwordInput,true);passwordInput?.focus();
+          toast(message,'err');return;
+        }
+        clearError();
+        editForm.querySelectorAll('button').forEach(btn=>btn.disabled=true);
         try{
-          await api(`/api/platform/accounts/${encodeURIComponent(resetting)}/password`,{method:'PUT',body:JSON.stringify({password})});
-          resetting=null;render();showCreated('reset',account?.loginName||'',password);toast('密码已重置','ok');
-        }catch(err){toast(err.message,'err');resetForm.querySelectorAll('button').forEach(b=>b.disabled=false)}
+          const body=newPassword?{chineseName,password:newPassword}:{chineseName};
+          const saved=await api(`/api/platform/accounts/${encodeURIComponent(editingId)}/profile`,{method:'PUT',body:JSON.stringify(body)});
+          accounts=accounts.map(a=>Number(a.userId)===Number(saved.userId)?{...a,...saved}:a);
+          const savedName=saved.chineseName||saved.loginName||'';
+          if(Array.isArray(state.data?.users))state.data.users=state.data.users.map(u=>Number(u.id)===Number(saved.userId)?{...u,chineseName:savedName}:u);
+          const current=state.currentUser;
+          if(current&&!current.isGuest&&(Number(current.id)===Number(saved.userId)||String(current.loginName||'').toLowerCase()===String(saved.loginName||'').toLowerCase())){
+            state.currentUser={...current,chineseName:savedName};
+            renderUserBadge();
+          }
+          editingId=null;render();
+          if(newPassword){
+            showCreated('reset',saved.loginName||account?.loginName||'',newPassword);
+            toast(lfT('密码已重置','Password reset'),'ok');
+          }else{
+            toast(lfT('中文名已保存','Chinese name saved'),'ok');
+          }
+        }catch(err){
+          const message=err.message||lfT('保存失败，请重试','Save failed. Please try again.');
+          showError(message);
+          setInvalid(chineseInput,/中文名|1–32/.test(message));
+          setInvalid(passwordInput,/密码|password/i.test(message));
+          toast(message,'err');
+          editForm.querySelectorAll('button').forEach(btn=>btn.disabled=false);
+        }
       };
     }
   };
@@ -2123,7 +2226,7 @@ async function loadPlatformAccounts(host){
     try{
       const saved=await api(`/api/platform/accounts/${encodeURIComponent(id)}/disabled`,{method:'PUT',body:JSON.stringify({disabled})});
       accounts=accounts.map(a=>a.userId===id?{...a,...saved}:a);
-      if(resetting===id)resetting=null;
+      if(editingId===id)editingId=null;
       render();toast(disabled?lfT(`已停用 ${login}`,`${login} disabled`):lfT(`已启用 ${login}`,`${login} enabled`),'ok');
     }catch(err){toast(err.message,'err');if(btn)btn.disabled=false}
   };
@@ -2530,9 +2633,18 @@ function renderUserProfilePopover() {
       ${themeSegmentHTML()}
       ${versionRow}
       <div class="upp-footer">
+        <button id="uppEditNameBtn" class="button small ghost upp-full-btn" type="button">修改中文名</button>
         <button id="uppLogoutBtn" class="button small ghost upp-btn-danger upp-full-btn" type="button" title="退出当前登录">退出登录</button>
       </div>
     `;
+    const editNameBtn = popover.querySelector('#uppEditNameBtn');
+    if (editNameBtn) {
+      editNameBtn.onclick = () => {
+        $('#userProfileWrap')?.classList.remove('is-open');
+        $('#userBadge')?.setAttribute('aria-expanded', 'false');
+        switchView('settings');
+      };
+    }
     const logoutBtn = popover.querySelector('#uppLogoutBtn');
     if (logoutBtn) {
       logoutBtn.onclick = async () => {

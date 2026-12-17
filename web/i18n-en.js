@@ -6150,3 +6150,15 @@ window.LF_I18N_PRODUCT_ONLY = {
   "，需要有权限的成员确认": true,
   "，默认 10 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器按各自上限计数。": true
 };
+
+Object.assign(window.LF_I18N_EXACT_EN, {
+  "修改中文名":"Change Chinese name",
+  "中文名":"Chinese name",
+  "中文名（选填）":"Chinese name (optional)",
+  "留空则使用用户名":"Leave blank to use your username",
+  "留空则使用登录名":"Leave blank to use your login name",
+  "留空则不修改，至少 6 位":"Leave blank to keep the current password (min 6 characters)",
+  "中文名已保存":"Chinese name saved",
+  "保存失败，请重试":"Save failed. Please try again.",
+  "中文名需为 1–32 个字符，请勿包含换行或控制字符，请修改后重试":"Chinese name must be 1–32 characters and must not contain line breaks or control characters. Please try again."
+});
