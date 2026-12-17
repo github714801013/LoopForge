@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
 // Local accounts are an optional identity adapter. User IDs, permissions and
@@ -39,6 +40,42 @@ func (r *UsersRepo) SetLocalPassword(userID int64, password string) error {
 		return err
 	}
 	return upsert(r.DB, "local_accounts", map[string]any{"user_id": userID, "password_hash": string(hash)})
+}
+
+// UpdateUserChineseNameAndPassword 在同一事务内更新中文名与本地密码；任一
+// 写入失败时整体回滚，避免只改中文名或只改密码的半成功状态。
+func (r *UsersRepo) UpdateUserChineseNameAndPassword(id int64, chineseName, password string) (domain.User, error) {
+	if len(password) < MinPasswordLength || len(password) > MaxPasswordLength {
+		return domain.User{}, errPasswordLength
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return domain.User{}, err
+	}
+	err = r.DB.Transaction(func(tx *gorm.DB) error {
+		var count int64
+		if err := tx.Model(&userRow{}).Where("id = ?", id).Count(&count).Error; err != nil {
+			return err
+		}
+		if count == 0 {
+			return errors.New("user not found")
+		}
+		if err := tx.Model(&userRow{}).Where("id = ?", id).Updates(map[string]any{
+			"chinese_name": chineseName,
+			"updated_at":   time.Now().UTC(),
+		}).Error; err != nil {
+			return err
+		}
+		return upsert(tx, "local_accounts", map[string]any{"user_id": id, "password_hash": string(hash)})
+	})
+	if err != nil {
+		return domain.User{}, err
+	}
+	user, ok := r.User(id)
+	if !ok {
+		return domain.User{}, errors.New("user not found")
+	}
+	return user, nil
 }
 
 var ErrLoginTaken = errors.New("login already exists")

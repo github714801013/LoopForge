@@ -51,6 +51,8 @@ func TestNormalizeChineseName(t *testing.T) {
 		{name: "tab", raw: "张\t三"},
 		{name: "nul control", raw: "张\x00三"},
 		{name: "del control", raw: "张\x7f三"},
+		{name: "line separator", raw: "张\u2028三"},
+		{name: "paragraph separator", raw: "张\u2029三"},
 		{name: "mixed unicode too long", raw: strings.Repeat("a", 32) + "张"},
 	}
 	for _, tc := range invalid {
@@ -181,6 +183,8 @@ func TestRegisterChineseName(t *testing.T) {
 			{login: "cn_reg_nl", name: "张\n三"},
 			{login: "cn_reg_cr", name: "张\r三"},
 			{login: "cn_reg_tab", name: "张\t三"},
+			{login: "cn_reg_ls", name: "张\u2028三"},
+			{login: "cn_reg_ps", name: "张\u2029三"},
 		} {
 			w, _, _ := register(map[string]any{"login": tc.login, "password": "bad-name-pass", "chineseName": tc.name})
 			if w.Code != 400 {
@@ -287,7 +291,7 @@ func TestLocalProfileUpdate(t *testing.T) {
 		if w := client.call(owner, "PUT", ownerPath, origin, jsonBody(t, map[string]any{"chineseName": "保持名称"})); w.Code != 200 {
 			t.Fatalf("seed chinese name = %d %s", w.Code, w.Body.String())
 		}
-		for _, name := range []string{strings.Repeat("张", 33), "张\n三", "张\t三"} {
+		for _, name := range []string{strings.Repeat("张", 33), "张\n三", "张\t三", "张\u2028三", "张\u2029三"} {
 			w := client.call(owner, "PUT", ownerPath, origin, jsonBody(t, map[string]any{"chineseName": name}))
 			if w.Code != 400 || !strings.Contains(w.Body.String(), "中文名") || !strings.Contains(w.Body.String(), "1–32") {
 				t.Fatalf("invalid %q = %d %s", name, w.Code, w.Body.String())
@@ -484,7 +488,7 @@ func TestPlatformAccountProfileUpdate(t *testing.T) {
 
 	t.Run("invalid chinese name rejects whole update including password", func(t *testing.T) {
 		beforeHash := passwordHash(alice.ID)
-		for _, name := range []string{strings.Repeat("张", 33), "张\n三", "张\t三"} {
+		for _, name := range []string{strings.Repeat("张", 33), "张\n三", "张\t三", "张\u2028三", "张\u2029三"} {
 			w := client.call(owner, "PUT", alicePath, origin, jsonBody(t, map[string]any{"chineseName": name, "password": "should-not-apply-pass"}))
 			if w.Code != 400 || !strings.Contains(w.Body.String(), "中文名") || !strings.Contains(w.Body.String(), "1–32") {
 				t.Fatalf("invalid %q = %d %s", name, w.Code, w.Body.String())
@@ -582,6 +586,72 @@ func TestPlatformAccountProfileUpdate(t *testing.T) {
 		w := client.call(owner, "GET", alicePath, "", "")
 		if w.Code != 405 || !strings.Contains(w.Body.String(), "method not allowed") {
 			t.Fatalf("GET = %d %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("password length boundaries 6 and 72 accepted, 73 rejected", func(t *testing.T) {
+		minPassword := "123456"
+		w := client.call(owner, "PUT", alicePath, origin, jsonBody(t, map[string]any{"chineseName": "爱丽丝六位", "password": minPassword}))
+		if w.Code != 200 {
+			t.Fatalf("min password = %d %s", w.Code, w.Body.String())
+		}
+		if !s.CheckLocalPassword(alice.ID, minPassword) || loginAttempt("alice", minPassword).Code != 200 {
+			t.Fatal("6-byte password should work")
+		}
+		if stored, _ := s.User(alice.ID); stored.ChineseName != "爱丽丝六位" {
+			t.Fatalf("chinese name = %q", stored.ChineseName)
+		}
+
+		maxPassword := strings.Repeat("a", 72)
+		w = client.call(owner, "PUT", alicePath, origin, jsonBody(t, map[string]any{"chineseName": "爱丽丝七十二", "password": maxPassword}))
+		if w.Code != 200 {
+			t.Fatalf("max password = %d %s", w.Code, w.Body.String())
+		}
+		if !s.CheckLocalPassword(alice.ID, maxPassword) || loginAttempt("alice", maxPassword).Code != 200 {
+			t.Fatal("72-byte password should work")
+		}
+		if stored, _ := s.User(alice.ID); stored.ChineseName != "爱丽丝七十二" {
+			t.Fatalf("chinese name = %q", stored.ChineseName)
+		}
+
+		beforeHash := passwordHash(alice.ID)
+		w = client.call(owner, "PUT", alicePath, origin, jsonBody(t, map[string]any{"chineseName": "不应保存七十三", "password": strings.Repeat("a", 73)}))
+		if w.Code != 400 {
+			t.Fatalf("73-byte password = %d %s", w.Code, w.Body.String())
+		}
+		if stored, _ := s.User(alice.ID); stored.ChineseName != "爱丽丝七十二" {
+			t.Fatalf("chinese name must stay on 73-byte rejection: %q", stored.ChineseName)
+		}
+		if passwordHash(alice.ID) != beforeHash || !s.CheckLocalPassword(alice.ID, maxPassword) {
+			t.Fatal("password must stay unchanged on 73-byte rejection")
+		}
+	})
+
+	t.Run("password write failure rolls back chinese name", func(t *testing.T) {
+		before, _ := s.User(alice.ID)
+		beforeHash := passwordHash(alice.ID)
+		for _, stmt := range []string{
+			"CREATE TRIGGER fail_local_accounts_insert BEFORE INSERT ON local_accounts BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+			"CREATE TRIGGER fail_local_accounts_update BEFORE UPDATE ON local_accounts BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+		} {
+			if err := s.DB.Exec(stmt).Error; err != nil {
+				t.Skipf("sqlite trigger unavailable: %v", err)
+			}
+		}
+		defer func() {
+			s.DB.Exec("DROP TRIGGER IF EXISTS fail_local_accounts_insert")
+			s.DB.Exec("DROP TRIGGER IF EXISTS fail_local_accounts_update")
+		}()
+		w := client.call(owner, "PUT", alicePath, origin, jsonBody(t, map[string]any{"chineseName": "事务回滚名", "password": "{{SECRET_txrollback1}}"}))
+		if w.Code == 200 {
+			t.Fatalf("forced password failure must not succeed: %d %s", w.Code, w.Body.String())
+		}
+		after, _ := s.User(alice.ID)
+		if after.ChineseName != before.ChineseName {
+			t.Fatalf("chinese name must roll back: %q -> %q", before.ChineseName, after.ChineseName)
+		}
+		if passwordHash(alice.ID) != beforeHash {
+			t.Fatal("password hash must roll back")
 		}
 	})
 }

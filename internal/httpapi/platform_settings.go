@@ -157,7 +157,7 @@ func (h *usersHandlers) resetPlatformAccountPassword(c *gin.Context) {
 }
 
 // updatePlatformAccountProfile 由平台管理员编辑成员中文名；新密码非空时同时
-// 重置本地密码。两项全部校验通过后才写入数据库。
+// 重置本地密码。两项全部校验通过后在同一事务内写入数据库。
 func (h *usersHandlers) updatePlatformAccountProfile(c *gin.Context) {
 	if !h.platformAdminWrite(c) {
 		return
@@ -202,15 +202,14 @@ func (h *usersHandlers) updatePlatformAccountProfile(c *gin.Context) {
 			return
 		}
 	}
-	if _, err := h.repo.UpdateUserChineseName(id, name); err != nil {
-		respond(c, err)
-		return
-	}
 	if input.Password != "" {
-		if err := h.repo.SetLocalPassword(id, input.Password); err != nil {
+		if _, err := h.repo.UpdateUserChineseNameAndPassword(id, name, input.Password); err != nil {
 			respond(c, err)
 			return
 		}
+	} else if _, err := h.repo.UpdateUserChineseName(id, name); err != nil {
+		respond(c, err)
+		return
 	}
 	c.JSON(http.StatusOK, h.platformAccount(id))
 }

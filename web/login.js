@@ -18,7 +18,7 @@ function authErrorMessage(status, payload, creating) {
   return payload?.error || t('操作失败', 'Request failed');
 }
 
-const CHINESE_NAME_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const CHINESE_NAME_CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 function chineseNameError(raw) {
   const name = String(raw ?? '').trim();
   if (!name) return '';

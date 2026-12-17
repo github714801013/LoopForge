@@ -105,3 +105,56 @@ func TestCreateLocalAccountWithChineseName(t *testing.T) {
 		t.Fatalf("short password error = %v", err)
 	}
 }
+
+func TestUpdateUserChineseNameAndPassword(t *testing.T) {
+	s, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+
+	u, err := s.CreateLocalAccountWithChineseName("tx_ok", "old-pass", "旧名", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := s.UpdateUserChineseNameAndPassword(u.ID, "新名", "new-pass")
+	if err != nil {
+		t.Fatalf("UpdateUserChineseNameAndPassword: %v", err)
+	}
+	if updated.ID != u.ID || updated.LoginName != "tx_ok" || updated.ChineseName != "新名" {
+		t.Fatalf("updated = %+v", updated)
+	}
+	if s.CheckLocalPassword(u.ID, "old-pass") || !s.CheckLocalPassword(u.ID, "new-pass") {
+		t.Fatal("local password should change to new value")
+	}
+
+	if _, err := s.UpdateUserChineseNameAndPassword(u.ID, "不应保存", "123"); err == nil {
+		t.Fatal("short password should fail")
+	}
+	if stored, _ := s.User(u.ID); stored.ChineseName != "新名" || !s.CheckLocalPassword(u.ID, "new-pass") {
+		t.Fatal("failed update must keep chinese name and password")
+	}
+	if _, err := s.UpdateUserChineseNameAndPassword(999999, "不存在", "valid-pass"); err == nil {
+		t.Fatal("missing user should fail")
+	}
+
+	for _, stmt := range []string{
+		"CREATE TRIGGER fail_local_accounts_insert BEFORE INSERT ON local_accounts BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+		"CREATE TRIGGER fail_local_accounts_update BEFORE UPDATE ON local_accounts BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+	} {
+		if err := s.DB.Exec(stmt).Error; err != nil {
+			t.Skipf("sqlite trigger unavailable: %v", err)
+		}
+	}
+	defer func() {
+		s.DB.Exec("DROP TRIGGER IF EXISTS fail_local_accounts_insert")
+		s.DB.Exec("DROP TRIGGER IF EXISTS fail_local_accounts_update")
+	}()
+	if _, err := s.UpdateUserChineseNameAndPassword(u.ID, "事务回滚名", "rollback-pass"); err == nil {
+		t.Fatal("forced local account write failure should fail")
+	}
+	stored, _ := s.User(u.ID)
+	if stored.ChineseName != "新名" || !s.CheckLocalPassword(u.ID, "new-pass") {
+		t.Fatalf("failed transaction must roll back: %+v", stored)
+	}
+}

@@ -1741,7 +1741,7 @@ async function refreshGongfengGrant(){
 }
 
 const CHINESE_NAME_RULE_ERROR=()=>lfT('中文名需为 1–32 个字符，请勿包含换行或控制字符，请修改后重试','Chinese name must be 1–32 characters and must not contain line breaks or control characters. Please try again.');
-const CHINESE_NAME_CONTROL=/[\u0000-\u001f\u007f-\u009f]/;
+const CHINESE_NAME_CONTROL=/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 function chineseNameError(raw){
   const name=String(raw??'').trim();
   if(!name)return '';

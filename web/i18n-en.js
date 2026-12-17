@@ -6159,6 +6159,5 @@ Object.assign(window.LF_I18N_EXACT_EN, {
   "留空则使用登录名":"Leave blank to use your login name",
   "留空则不修改，至少 6 位":"Leave blank to keep the current password (min 6 characters)",
   "中文名已保存":"Chinese name saved",
-  "保存失败，请重试":"Save failed. Please try again.",
   "中文名需为 1–32 个字符，请勿包含换行或控制字符，请修改后重试":"Chinese name must be 1–32 characters and must not contain line breaks or control characters. Please try again."
 });

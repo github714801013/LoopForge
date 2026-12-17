@@ -28,7 +28,7 @@ func normalizeChineseName(raw string) (string, error) {
 		return "", errors.New(chineseNameRuleError)
 	}
 	for _, r := range name {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 			return "", errors.New(chineseNameRuleError)
 		}
 	}
