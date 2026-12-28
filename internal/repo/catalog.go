@@ -13,6 +13,7 @@ import (
 
 	"agentflow/internal/domain"
 	"agentflow/internal/locale"
+	"agentflow/internal/objectstore"
 
 	"gorm.io/gorm"
 )
@@ -212,15 +213,30 @@ func (r *CatalogRepo) PutSkill(v domain.SkillDefinition) error {
 }
 
 func (r *CatalogRepo) DeleteSkill(id string) error {
-	if _, ok := r.Skill(id); !ok {
-		return fmt.Errorf("skill not found")
-	}
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	var oldKeys []string
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		var row skillRow
+		if err := r.locking(tx).Select("id").Where("id = ?", id).Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("skill not found")
+			}
+			return err
+		}
+		keys, err := skillFileStorageKeys(tx, id)
+		if err != nil {
+			return err
+		}
+		oldKeys = keys
 		if err := tx.Where("skill_id = ?", id).Delete(&skillFileRow{}).Error; err != nil {
 			return err
 		}
 		return tx.Table("skills").Where("id = ?", id).Delete(nil).Error
 	})
+	if err != nil {
+		return err
+	}
+	r.deleteUnreferencedSkillObjects(objectstore.Current(), id, oldKeys)
+	return nil
 }
 
 func (r *CatalogRepo) MCPServers() []domain.MCPServerDefinition {
@@ -353,15 +369,30 @@ func (r *CatalogRepo) saveMCPServer(tx *gorm.DB, change MCPServerChange, written
 }
 
 func (r *CatalogRepo) DeleteMCPServer(id string) error {
-	if _, ok := r.MCPServer(id); !ok {
-		return fmt.Errorf("MCP not found")
-	}
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	var oldKeys []string
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		var row mcpServerRow
+		if err := r.locking(tx).Select("id").Where("id = ?", id).Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("MCP not found")
+			}
+			return err
+		}
+		keys, err := mcpFileStorageKeys(tx, id)
+		if err != nil {
+			return err
+		}
+		oldKeys = keys
 		if err := tx.Where("mcp_id = ?", id).Delete(&mcpFileRow{}).Error; err != nil {
 			return err
 		}
 		return tx.Table("mcp_servers").Where("id = ?", id).Delete(nil).Error
 	})
+	if err != nil {
+		return err
+	}
+	r.deleteUnreferencedMCPObjects(objectstore.Current(), id, oldKeys)
+	return nil
 }
 
 func (r *CatalogRepo) DeleteAgent(id string) error {

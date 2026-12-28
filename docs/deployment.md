@@ -150,6 +150,37 @@ The installer and `./start.sh pull` configure `AGENTFLOW_PROJECT_CREDENTIAL_KEY`
 
 Use a project-specific name for any credential that would otherwise share a variable name with a platform executor, Git authentication, or proxy setting. Runners receive only the variables selected for the current execution. Remote execution of these bindings requires Runner 0.12.1 or later.
 
+### S3-compatible object storage
+
+Assistant attachments, skill and MCP files, run artifacts, previews and issue images can be stored in an S3-compatible bucket instead of the platform data volume and MySQL. Create the bucket as private: downloads stay server-side through the authenticated API, and LoopForge does not issue presigned URLs or accept direct client uploads. Point every API instance at the same endpoint, bucket and prefix so any instance can read what another wrote.
+
+Set these keys in `.env`; `compose.yaml` passes them only to the platform container:
+
+| Setting | Meaning |
+| --- | --- |
+| `AGENTFLOW_S3_BUCKET` | Private bucket name. Empty disables object storage and keeps the legacy local/database paths. |
+| `AGENTFLOW_S3_ENDPOINT` | S3-compatible endpoint; required when a bucket is set. |
+| `AGENTFLOW_S3_REGION` | Region, `us-east-1` by default. |
+| `AGENTFLOW_S3_ACCESS_KEY_ID`, `AGENTFLOW_S3_SECRET_ACCESS_KEY` | Optional static credential pair. When omitted, the AWS SDK default credential chain is used. |
+| `AGENTFLOW_S3_SESSION_TOKEN` | Optional session token for temporary static credentials. |
+| `AGENTFLOW_S3_USE_PATH_STYLE` | `true` by default, which most self-hosted endpoints need; use `false` for virtual-hosted-style buckets. |
+| `AGENTFLOW_S3_PREFIX` | Optional relative key prefix; defaults to `loopforge/` when empty. Absolute paths and `..` are rejected. |
+| `AGENTFLOW_S3_REQUIRED` | Production sets `true`, so startup fails and names the missing key instead of silently falling back. Local and test installations leave it `false`. |
+
+Before starting a release that writes objects, apply `migrations/043_s3_object_storage.sql` to the deployment database. It adds the assistant attachment metadata and cross-instance collection tables plus the `storage_key` columns, and is safe to run more than once.
+
+Move existing local and database data into the bucket with the standalone migration command from the repository root. It reads the same `AGENTFLOW_S3_*` settings and `AGENTFLOW_MYSQL_DSN` (or `--mysql-dsn`) as the platform:
+
+```bash
+go run ./cmd/loopforge-s3-migrate --dry-run
+go run ./cmd/loopforge-s3-migrate
+go run ./cmd/loopforge-s3-migrate --verify
+```
+
+`--dry-run` prints the plan without writing objects or the database; the normal run uploads objects, backfills `storage_key` and writes assistant metadata rows, skipping items that are already migrated; `--verify` is read-only and checks migrated objects plus assistant attachment metadata rows against the bucket, exiting non-zero for missing or inconsistent objects. Use `--only assistant,skills,mcp,artifacts,previews,issues` to limit domains (default all), `--batch-size` to set the database page size (default 200), and `--assistant-dir` to point at legacy assistant sidecars (default `AGENTFLOW_ASSISTANT_SESSION_DIR` or `~/.agentflow/assistant`). The command never deletes legacy data.
+
+Rollback: keep the legacy local files and database columns until verification passes in production. To roll back before cleanup, empty the `storage_key` columns (`skill_files`, `mcp_files`, `run_artifact_blobs`, `issue_images`), delete the assistant metadata rows (`assistant_attachment_objects`) written for migrated attachments, and unset `AGENTFLOW_S3_BUCKET` (and `AGENTFLOW_S3_REQUIRED`) so the platform returns to the legacy local/database paths. Do not remove legacy data until acceptance is complete; cleaning up old sidecars and embedded columns is a separate, explicit operation to run only after verification.
+
 ### Docker sandboxes
 
 The platform exposes a built-in default sandbox (`generic-docker`, built from its own Dockerfile) even when the catalog SQL has not been installed. It is an in-memory fallback and does not insert database rows. An existing saved `generic-docker` profile takes priority, including its configured driver and environment. The default cannot be deleted; edit its configuration or create another profile to change how tasks run. LOOPs that do not choose a sandbox run in it. The full installer still imports starter LOOPs and the welcome project; the seeded `generic-docker` Dockerfile matches the platform image, so Compose sandboxes reuse `AGENTFLOW_ISOLATED_IMAGE` instead of building. Without the catalog SQL, the first run builds the built-in Dockerfile once.

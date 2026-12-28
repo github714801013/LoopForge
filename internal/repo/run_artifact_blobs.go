@@ -7,9 +7,12 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/objectstore"
 
 	"gorm.io/gorm"
 )
@@ -17,10 +20,11 @@ import (
 const artifactBlobChunkBytes = 4 << 20
 
 type runArtifactBlobRow struct {
-	RunID  string `gorm:"primaryKey;size:64"`
-	ID     string `gorm:"primaryKey;size:64"`
-	Size   int64
-	Digest string `gorm:"size:64"`
+	RunID      string `gorm:"primaryKey;size:64"`
+	ID         string `gorm:"primaryKey;size:64"`
+	Size       int64
+	Digest     string `gorm:"size:64"`
+	StorageKey string `gorm:"column:storage_key;size:512"`
 }
 
 func (runArtifactBlobRow) TableName() string { return "run_artifact_blobs" }
@@ -58,6 +62,9 @@ func saveArtifactBlob(tx *gorm.DB, runID, id string, source io.Reader) (domain.A
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return domain.ArtifactBlob{}, err
 	}
+	if objectstore.Enabled() {
+		return saveArtifactBlobObject(tx, runID, id, source)
+	}
 	row = runArtifactBlobRow{RunID: runID, ID: id}
 	if err := tx.Create(&row).Error; err != nil {
 		return domain.ArtifactBlob{}, err
@@ -92,6 +99,41 @@ func saveArtifactBlob(tx *gorm.DB, runID, id string, source io.Reader) (domain.A
 	return row.blob(), nil
 }
 
+// saveArtifactBlobObject keeps the whole body in memory because the object key
+// is fixed by (run_id,id). A failed transaction can leave the uploaded object
+// behind; retries overwrite the same key or operators remove the orphan.
+func saveArtifactBlobObject(tx *gorm.DB, runID, id string, source io.Reader) (domain.ArtifactBlob, error) {
+	data, err := io.ReadAll(io.LimitReader(source, domain.MaxSOPArtifactBytes+1))
+	if err != nil {
+		return domain.ArtifactBlob{}, err
+	}
+	if len(data) > domain.MaxSOPArtifactBytes {
+		return domain.ArtifactBlob{}, domain.ErrArtifactTooLarge
+	}
+	objects := objectstore.Current()
+	if objects == nil {
+		return domain.ArtifactBlob{}, errors.New("artifact blob: object storage is not configured")
+	}
+	key, err := objectstore.Key("artifacts", runID, id)
+	if err != nil {
+		return domain.ArtifactBlob{}, err
+	}
+	sum := sha256.Sum256(data)
+	row := runArtifactBlobRow{
+		RunID: runID, ID: id, Size: int64(len(data)),
+		Digest: hex.EncodeToString(sum[:]), StorageKey: key,
+	}
+	if _, err := objects.Put(tx.Statement.Context, key, bytes.NewReader(data), row.Size, "application/octet-stream"); err != nil {
+		return domain.ArtifactBlob{}, fmt.Errorf("save artifact blob %s: %w", key, err)
+	}
+	if err := upsert(tx, "run_artifact_blobs", map[string]any{
+		"run_id": row.RunID, "id": row.ID, "size": row.Size, "digest": row.Digest, "storage_key": row.StorageKey,
+	}); err != nil {
+		return domain.ArtifactBlob{}, err
+	}
+	return row.blob(), nil
+}
+
 func (row runArtifactBlobRow) blob() domain.ArtifactBlob {
 	return domain.ArtifactBlob{ID: row.ID, Size: row.Size, SHA256: row.Digest}
 }
@@ -103,16 +145,28 @@ func (r *RunsRepo) ArtifactBlob(ctx context.Context, runID, id string) (domain.A
 }
 
 func (r *RunsRepo) OpenArtifactBlob(ctx context.Context, runID, id string) (domain.ArtifactBlob, io.ReadCloser, error) {
-	blob, err := r.ArtifactBlob(ctx, runID, id)
-	if err != nil {
-		return blob, nil, err
+	var row runArtifactBlobRow
+	if err := r.DB.WithContext(ctx).Where("run_id = ? AND id = ?", runID, id).Take(&row).Error; err != nil {
+		return row.blob(), nil, err
+	}
+	if row.StorageKey != "" {
+		objects := objectstore.Current()
+		if objects == nil {
+			log.Printf("run artifact blob %s/%s: object storage is not configured", runID, id)
+			return row.blob(), nil, fmt.Errorf("run artifact blob %s/%s: object storage is not configured", runID, id)
+		}
+		reader, err := objects.Open(ctx, row.StorageKey)
+		if err != nil {
+			return row.blob(), nil, err
+		}
+		return row.blob(), reader, nil
 	}
 	rows, err := r.DB.WithContext(ctx).Model(&runArtifactBlobChunk{}).Select("data").
 		Where("run_id = ? AND blob_id = ?", runID, id).Order("sequence").Rows()
 	if err != nil {
-		return blob, nil, err
+		return row.blob(), nil, err
 	}
-	return blob, &artifactBlobReader{rows: rows, remaining: blob.Size}, nil
+	return row.blob(), &artifactBlobReader{rows: rows, remaining: row.Size}, nil
 }
 
 type artifactBlobReader struct {

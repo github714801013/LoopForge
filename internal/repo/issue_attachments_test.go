@@ -2,11 +2,72 @@ package repo
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"testing"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/objectstore"
 )
+
+func TestFreezeRunIssueAssetsLoadsS3ImageData(t *testing.T) {
+	store := openIssueImageTestStore(t)
+	objects := objectstore.NewMemoryStore()
+	enableIssueImageObjects(t, objects)
+	issue := domain.Issue{ID: "issue-run-assets-s3", ProjectID: "platform", Title: "Frozen S3"}
+	data := []byte("\x89PNG\r\n\x1a\nfrozen-image")
+	image := IssueImage{ID: "image-run-assets", Name: "screen.png", MediaType: "image/png", Data: data}
+	attachment := IssueAttachment{ID: "att-run-assets", Name: "notes.md", Kind: IssueAttachmentKindMarkdown, MediaType: "text/markdown; charset=utf-8", Data: []byte("# notes")}
+	if err := store.CreateIssueWithAssets(issue, []IssueImage{image}, []IssueAttachment{attachment}); err != nil {
+		t.Fatal(err)
+	}
+	run := domain.Run{ID: "run-s3-freeze", Status: "queued", ExecutionContext: domain.TelemetryContext{IssueID: issue.ID, ProjectID: issue.ProjectID}}
+	if err := store.PutRun(run); err != nil {
+		t.Fatalf("PutRun: %v", err)
+	}
+	assets, err := store.RunIssueAssets(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(assets) != 2 {
+		t.Fatalf("assets = %+v", assets)
+	}
+	byID := make(map[string]RunIssueAsset, len(assets))
+	for _, asset := range assets {
+		byID[asset.ID] = asset
+	}
+	if frozen := byID[image.ID]; !frozen.LegacyImage || frozen.Kind != IssueAttachmentKindImage || frozen.Name != image.Name || frozen.MediaType != image.MediaType || !bytes.Equal(frozen.Data, data) {
+		t.Fatalf("frozen image = %+v", frozen)
+	}
+	if frozen := byID[attachment.ID]; frozen.LegacyImage || frozen.Kind != attachment.Kind || !bytes.Equal(frozen.Data, attachment.Data) {
+		t.Fatalf("frozen attachment = %+v", frozen)
+	}
+	child := domain.Run{ID: "run-s3-freeze-child", Status: "queued", ExecutionContext: domain.TelemetryContext{
+		IssueID: issue.ID, ProjectID: issue.ProjectID, ParentRunID: run.ID,
+	}}
+	if err := store.PutRun(child); err != nil {
+		t.Fatalf("PutRun child: %v", err)
+	}
+	if inherited, err := store.RunIssueAsset(child.ID, image.ID, true); err != nil || !bytes.Equal(inherited.Data, data) {
+		t.Fatalf("child frozen image = %+v err %v", inherited, err)
+	}
+
+	missingIssue := domain.Issue{ID: "issue-run-assets-missing", ProjectID: "platform", Title: "Missing"}
+	missingImage := IssueImage{ID: "image-run-assets-missing", Name: "gone.png", MediaType: "image/png", Data: data}
+	if err := store.CreateIssueWithImages(missingIssue, []IssueImage{missingImage}); err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.Delete(context.Background(), "issues/"+missingIssue.ID+"/"+missingImage.ID); err != nil {
+		t.Fatal(err)
+	}
+	missingRun := domain.Run{ID: "run-s3-missing-image", Status: "queued", ExecutionContext: domain.TelemetryContext{IssueID: missingIssue.ID, ProjectID: missingIssue.ProjectID}}
+	if err := store.PutRun(missingRun); err == nil {
+		t.Fatal("PutRun froze a missing object")
+	}
+	if assets, err := store.RunIssueAssets(missingRun.ID); err != nil || len(assets) != 0 {
+		t.Fatalf("failed run froze assets: %+v err %v", assets, err)
+	}
+}
 
 func TestIssueAttachmentsLifecycleAndLimits(t *testing.T) {
 	store, err := OpenTest()

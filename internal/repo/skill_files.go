@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/objectstore"
 
 	"gorm.io/gorm"
 )
@@ -43,7 +45,12 @@ func (r *CatalogRepo) SkillFileContent(skillID, path string) ([]byte, bool) {
 	if err := r.DB.Where("skill_id = ? AND path = ?", skillID, path).Take(&row).Error; err != nil {
 		return nil, false
 	}
-	return row.Content, true
+	content, err := loadSkillFileContent(row)
+	if err != nil {
+		log.Printf("skill file %s/%s: %v", skillID, path, err)
+		return nil, false
+	}
+	return content, true
 }
 
 // SkillFileContents loads every binary file of a skill (path -> bytes).
@@ -53,10 +60,42 @@ func (r *CatalogRepo) SkillFileContents(skillID string) map[string][]byte {
 		return nil
 	}
 	out := make(map[string][]byte, len(rows))
+	var refs []storageFileRef
 	for _, row := range rows {
-		out[row.Path] = row.Content
+		if row.StorageKey == "" {
+			out[row.Path] = row.Content
+			continue
+		}
+		refs = append(refs, storageFileRef{Path: row.Path, Key: row.StorageKey, Size: row.Size, SHA256: row.SHA256})
+	}
+	if len(refs) == 0 {
+		return out
+	}
+	store := objectstore.Current()
+	if store == nil {
+		log.Printf("skill files %s: object storage is not configured", skillID)
+		return nil
+	}
+	loaded, err := readStorageObjects(store, refs)
+	if err != nil {
+		log.Printf("skill files %s: %v", skillID, err)
+		return nil
+	}
+	for path, content := range loaded {
+		out[path] = content
 	}
 	return out
+}
+
+func loadSkillFileContent(row skillFileRow) ([]byte, error) {
+	if row.StorageKey == "" {
+		return row.Content, nil
+	}
+	store := objectstore.Current()
+	if store == nil {
+		return nil, errors.New("object storage is not configured")
+	}
+	return readStorageObject(store, row.StorageKey, row.Size, row.SHA256)
 }
 
 // SkillFileTotalBytes returns the combined size of the binary files.
@@ -80,18 +119,94 @@ func (r *CatalogRepo) PutSkillFiles(skillID string, files []SkillFileInput) erro
 	if len(files) == 0 {
 		return errors.New("no skill files to store")
 	}
-	now := time.Now().UTC()
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	return r.putSkillFileSet(skillID, files, time.Now().UTC(), nil)
+}
+
+// putSkillFileSet 在技能行锁内上传正文并替换行与 manifest。同一技能的上传、
+// 提交和对象清理因此串行；失败时本次上传的对象、成功后不再被引用的旧对象
+// 都由 deleteUnreferencedSkillObjects 在锁内按当前 DB 引用删除。
+func (r *CatalogRepo) putSkillFileSet(skillID string, files []SkillFileInput, now time.Time, writeDefinition func(tx *gorm.DB) error) error {
+	for _, file := range files {
+		if err := validateSkillFileInput(file); err != nil {
+			return err
+		}
+	}
+	store := objectstore.Current()
+	var oldKeys, uploaded []string
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		if writeDefinition != nil {
+			if err := writeDefinition(tx); err != nil {
+				return err
+			}
+		} else {
+			var row skillRow
+			if err := r.locking(tx).Select("id").Where("id = ?", skillID).Take(&row).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("skill %s not found", skillID)
+				}
+				return err
+			}
+		}
+		if store != nil {
+			keys, err := skillFileStorageKeys(tx, skillID)
+			if err != nil {
+				return err
+			}
+			oldKeys = keys
+			for _, file := range files {
+				key, err := skillFileStorageKey(skillID, file.Path, file.Content)
+				if err != nil {
+					return err
+				}
+				if err := putStorageObject(store, key, file.Content); err != nil {
+					return err
+				}
+				uploaded = append(uploaded, key)
+			}
+		}
 		if err := tx.Where("skill_id = ?", skillID).Delete(&skillFileRow{}).Error; err != nil {
 			return err
 		}
-		for _, file := range files {
-			if err := writeSkillFileRow(tx, skillID, file, now); err != nil {
+		for i, file := range files {
+			storageKey := ""
+			if store != nil {
+				storageKey = uploaded[i]
+			}
+			if err := writeSkillFileRow(tx, skillID, file, now, storageKey); err != nil {
 				return err
 			}
 		}
 		return refreshSkillFileRefs(tx, skillID, now)
 	})
+	if err != nil {
+		r.deleteUnreferencedSkillObjects(store, skillID, uploaded)
+		return err
+	}
+	r.deleteUnreferencedSkillObjects(store, skillID, oldKeys)
+	return nil
+}
+
+// deleteUnreferencedSkillObjects 在技能行锁内重新读取当前引用，只删除不再被
+// 该技能引用的内容寻址对象，避免并发保存重新引用同一 key 时被误删。
+func (r *CatalogRepo) deleteUnreferencedSkillObjects(store objectstore.Store, skillID string, keys []string) {
+	if store == nil || len(keys) == 0 {
+		return
+	}
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		var row skillRow
+		if err := r.locking(tx).Select("id").Where("id = ?", skillID).Take(&row).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		current, err := skillFileStorageKeys(tx, skillID)
+		if err != nil {
+			return err
+		}
+		deleteReplacedObjects(store, keys, current)
+		return nil
+	})
+	if err != nil {
+		log.Printf("skill files %s: delete unreferenced objects: %v", skillID, err)
+	}
 }
 
 // ErrSkillExists is returned when creating a skill with an existing ID.
@@ -135,61 +250,59 @@ func (r *CatalogRepo) PutSkillSnapshot(v domain.SkillDefinition, files []SkillFi
 	previousUpdatedAt := v.UpdatedAt
 	now := time.Now().UTC()
 	v.UpdatedAt = now
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	return r.putSkillFileSet(v.ID, files, now, func(tx *gorm.DB) error {
 		if create {
-			if err := insertSkill(tx, v); err != nil {
-				return err
-			}
-		} else {
-			var row skillRow
-			if err := r.locking(tx).Where("id = ?", v.ID).Take(&row).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return ErrSkillChanged
-				}
-				return err
-			}
-			var current domain.SkillDefinition
-			if err := json.Unmarshal(row.Payload, &current); err != nil {
-				return err
-			}
-			if current.ProjectID != v.ProjectID || !current.UpdatedAt.Equal(previousUpdatedAt) {
+			return insertSkill(tx, v)
+		}
+		var row skillRow
+		if err := r.locking(tx).Where("id = ?", v.ID).Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrSkillChanged
 			}
-			v.ID = row.ID
-			if err := tx.Model(&row).Updates(map[string]any{
-				"name": v.Name, "payload": mustJSON(v), "updated_at": timePtr(now),
-			}).Error; err != nil {
-				return err
-			}
-		}
-		if err := tx.Where("skill_id = ?", v.ID).Delete(&skillFileRow{}).Error; err != nil {
 			return err
 		}
-		for _, file := range files {
-			if err := writeSkillFileRow(tx, v.ID, file, now); err != nil {
-				return err
-			}
+		var current domain.SkillDefinition
+		if err := json.Unmarshal(row.Payload, &current); err != nil {
+			return err
 		}
-		return refreshSkillFileRefs(tx, v.ID, now)
+		if current.ProjectID != v.ProjectID || !current.UpdatedAt.Equal(previousUpdatedAt) {
+			return ErrSkillChanged
+		}
+		v.ID = row.ID
+		return tx.Model(&row).Updates(map[string]any{
+			"name": v.Name, "payload": mustJSON(v), "updated_at": timePtr(now),
+		}).Error
 	})
 }
 
-func writeSkillFileRow(tx *gorm.DB, skillID string, file SkillFileInput, now time.Time) error {
+func validateSkillFileInput(file SkillFileInput) error {
 	if err := domain.ValidateRelativeFilePath(file.Path); err != nil {
 		return err
 	}
 	if int64(len(file.Content)) > domain.SkillFileMaxBytes {
 		return fmt.Errorf("skill 文件 %s 超过 %dMB 限制", file.Path, domain.SkillFileMaxBytes>>20)
 	}
+	return nil
+}
+
+func writeSkillFileRow(tx *gorm.DB, skillID string, file SkillFileInput, now time.Time, storageKey string) error {
+	if err := validateSkillFileInput(file); err != nil {
+		return err
+	}
 	sum := sha256.Sum256(file.Content)
+	var content any = file.Content
+	if storageKey != "" {
+		content = nil
+	}
 	return upsert(tx, "skill_files", map[string]any{
-		"skill_id":   skillID,
-		"path":       file.Path,
-		"content":    file.Content,
-		"size":       int64(len(file.Content)),
-		"sha256":     hex.EncodeToString(sum[:]),
-		"unix_mode":  domain.NormalizeSkillFileMode(file.Mode),
-		"updated_at": &now,
+		"skill_id":    skillID,
+		"path":        file.Path,
+		"content":     content,
+		"size":        int64(len(file.Content)),
+		"sha256":      hex.EncodeToString(sum[:]),
+		"unix_mode":   domain.NormalizeSkillFileMode(file.Mode),
+		"storage_key": storageKey,
+		"updated_at":  &now,
 	})
 }
 
@@ -199,18 +312,57 @@ func (r *CatalogRepo) DeleteSkillFile(skillID, path string) error {
 		return errors.New("skill id and path are required")
 	}
 	now := time.Now().UTC()
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	var oldKeys []string
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		var skill skillRow
+		if err := r.locking(tx).Select("id").Where("id = ?", skillID).Take(&skill).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("skill %s not found", skillID)
+			}
+			return err
+		}
+		if objectstore.Enabled() {
+			var row skillFileRow
+			if err := tx.Select("storage_key").Where("skill_id = ? AND path = ?", skillID, path).Take(&row).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			if row.StorageKey != "" {
+				oldKeys = []string{row.StorageKey}
+			}
+		}
 		if err := tx.Where("skill_id = ? AND path = ?", skillID, path).Delete(&skillFileRow{}).Error; err != nil {
 			return err
 		}
 		return refreshSkillFileRefs(tx, skillID, now)
 	})
+	if err != nil {
+		return err
+	}
+	r.deleteUnreferencedSkillObjects(objectstore.Current(), skillID, oldKeys)
+	return nil
 }
 
 // DeleteSkillFiles removes every binary file of a skill without touching the
 // payload manifest (used when the whole skill row goes away).
 func (r *CatalogRepo) DeleteSkillFiles(skillID string) error {
-	return r.DB.Where("skill_id = ?", skillID).Delete(&skillFileRow{}).Error
+	var oldKeys []string
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		var skill skillRow
+		if err := r.locking(tx).Select("id").Where("id = ?", skillID).Take(&skill).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		keys, err := skillFileStorageKeys(tx, skillID)
+		if err != nil {
+			return err
+		}
+		oldKeys = keys
+		return tx.Where("skill_id = ?", skillID).Delete(&skillFileRow{}).Error
+	})
+	if err != nil {
+		return err
+	}
+	r.deleteUnreferencedSkillObjects(objectstore.Current(), skillID, oldKeys)
+	return nil
 }
 
 // refreshSkillFileRefs rewrites the fileRefs manifest on the skill payload

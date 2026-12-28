@@ -2,6 +2,7 @@ package repo
 
 import (
 	"errors"
+	"fmt"
 
 	"agentflow/internal/domain"
 
@@ -58,10 +59,30 @@ func (r *RunsRepo) freezeRunIssueAssets(tx *gorm.DB, run domain.Run) error {
 		}
 		return err
 	}
-	if err := tx.Exec(`INSERT INTO run_issue_assets (run_id, id, legacy_image, name, kind, media_type, data, position)
-		SELECT ?, id, ?, name, ?, media_type, data, position FROM issue_images WHERE issue_id = ?`,
-		run.ID, true, IssueAttachmentKindImage, issueID).Error; err != nil {
+	var images []issueImageRow
+	if err := tx.Where("issue_id = ?", issueID).Order("position, id").Find(&images).Error; err != nil {
 		return err
+	}
+	for _, row := range images {
+		data, err := loadIssueImageData(row.IssueImage)
+		if err != nil {
+			return fmt.Errorf("freeze run %s image %s: %w", run.ID, row.ID, err)
+		}
+		asset := runIssueAssetRow{
+			RunID: run.ID,
+			RunIssueAsset: RunIssueAsset{
+				ID:          row.ID,
+				LegacyImage: true,
+				Name:        row.Name,
+				Kind:        IssueAttachmentKindImage,
+				MediaType:   row.MediaType,
+				Data:        data,
+			},
+			Position: row.Position,
+		}
+		if err := tx.Create(&asset).Error; err != nil {
+			return err
+		}
 	}
 	return tx.Exec(`INSERT INTO run_issue_assets (run_id, id, legacy_image, name, kind, media_type, data, position)
 		SELECT ?, id, ?, name, kind, media_type, data, position FROM issue_attachments WHERE issue_id = ?`,

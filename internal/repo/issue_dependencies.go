@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/objectstore"
 
 	"gorm.io/gorm"
 )
@@ -51,7 +52,9 @@ func (r *IssuesRepo) PutIssueWithRelations(issue domain.Issue, images []IssueIma
 	if err != nil {
 		return err
 	}
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	objects := objectstore.Current()
+	var uploaded []string
+	err = r.DB.Transaction(func(tx *gorm.DB) error {
 		if err := r.locking(tx).Select("id").Where("id = ?", issue.ProjectID).Take(&projectRow{}).Error; err != nil {
 			return err
 		}
@@ -65,8 +68,15 @@ func (r *IssuesRepo) PutIssueWithRelations(issue domain.Issue, images []IssueIma
 		if len(images) == 0 && len(attachments) == 0 {
 			return upsert(tx, "issues", issueValues(issue))
 		}
-		return createIssueWithAssets(tx, issue, images, attachments)
+		var txErr error
+		uploaded, txErr = createIssueWithAssets(tx, objects, issue, images, attachments)
+		return txErr
 	})
+	if err != nil {
+		deleteIssueImageObjects(objects, uploaded)
+		return err
+	}
+	return nil
 }
 
 // UnmetIssuePrerequisites lists the unfinished requirements issue still

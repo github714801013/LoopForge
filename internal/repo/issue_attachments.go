@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/objectstore"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -75,7 +76,13 @@ func (r *IssuesRepo) IssueImagesWithData(issueID string) ([]IssueImage, error) {
 	}
 	out := make([]IssueImage, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, row.IssueImage)
+		image := row.IssueImage
+		data, err := loadIssueImageData(image)
+		if err != nil {
+			return nil, err
+		}
+		image.Data = data
+		out = append(out, image)
 	}
 	return out, nil
 }
@@ -87,19 +94,33 @@ func (r *IssuesRepo) CreateIssueWithAssets(issue domain.Issue, images []IssueIma
 	if err != nil {
 		return err
 	}
-	return r.DB.Transaction(func(tx *gorm.DB) error {
-		return createIssueWithAssets(tx, issue, images, attachments)
+	objects := objectstore.Current()
+	var uploaded []string
+	err = r.DB.Transaction(func(tx *gorm.DB) error {
+		var txErr error
+		uploaded, txErr = createIssueWithAssets(tx, objects, issue, images, attachments)
+		return txErr
 	})
-}
-
-func createIssueWithAssets(tx *gorm.DB, issue domain.Issue, images []IssueImage, attachments []IssueAttachment) error {
-	if err := tx.Table("issues").Create(issueValues(issue)).Error; err != nil {
+	if err != nil {
+		deleteIssueImageObjects(objects, uploaded)
 		return err
 	}
-	for position, image := range images {
+	return nil
+}
+
+// createIssueWithAssets 先插入 issue 行确认新 ID，再在事务内上传图片；冲突回滚时不会覆盖已有 issue 的对象。
+func createIssueWithAssets(tx *gorm.DB, objects objectstore.Store, issue domain.Issue, images []IssueImage, attachments []IssueAttachment) ([]string, error) {
+	if err := tx.Table("issues").Create(issueValues(issue)).Error; err != nil {
+		return nil, err
+	}
+	stored, uploaded, err := uploadIssueImages(objects, issue.ID, images)
+	if err != nil {
+		return uploaded, err
+	}
+	for position, image := range stored {
 		row := issueImageRow{IssueID: issue.ID, IssueImage: image, Position: position}
 		if err := tx.Create(&row).Error; err != nil {
-			return err
+			return uploaded, err
 		}
 	}
 	for position, att := range attachments {
@@ -108,10 +129,10 @@ func createIssueWithAssets(tx *gorm.DB, issue domain.Issue, images []IssueImage,
 		}
 		row := issueAttachmentRow{IssueID: issue.ID, IssueAttachment: att, Position: position}
 		if err := tx.Create(&row).Error; err != nil {
-			return err
+			return uploaded, err
 		}
 	}
-	return nil
+	return uploaded, nil
 }
 
 func (r *IssuesRepo) AddIssueAttachments(issueID string, attachments []IssueAttachment, maxCount int, maxTotalBytes int64) ([]IssueAttachment, error) {
