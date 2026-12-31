@@ -17,12 +17,14 @@ import (
 	"syscall"
 	"time"
 
+	"agentflow/internal/attachmentstore"
 	"agentflow/internal/config"
 	"agentflow/internal/credcrypt"
 	"agentflow/internal/engine"
 	"agentflow/internal/httpapi"
 	"agentflow/internal/managedcli"
 	"agentflow/internal/notification"
+	"agentflow/internal/objectstore"
 	"agentflow/internal/preview"
 	"agentflow/internal/repo"
 	"agentflow/internal/runtime"
@@ -159,6 +161,12 @@ func main() {
 		}
 		return
 	}
+	objectStoreCtx, cancelObjectStore := context.WithTimeout(context.Background(), 5*time.Second)
+	err := objectstore.ConfigureFromEnv(objectStoreCtx)
+	cancelObjectStore()
+	if err != nil {
+		log.Fatal(err)
+	}
 	role, err := resolveRole(*roleFlag)
 	if err != nil {
 		log.Fatal(err)
@@ -178,6 +186,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	attachmentstore.Configure(s)
 	keyring, err := credcrypt.FromEnv()
 	if err != nil {
 		log.Fatal(err)
@@ -479,7 +488,7 @@ func resolveWorkspaceRoot(override string) (string, error) {
 
 func attachPreviewStore(e *engine.Engine, s *repo.Store) {
 	cfg := preview.LoadConfig()
-	e.SetPreview(preview.NewService(s, preview.NewDBStore(s), cfg))
+	e.SetPreview(preview.NewService(s, preview.NewStore(objectstore.Current(), preview.NewDBStore(s)), cfg))
 	if cfg.PublicHost != "" {
 		log.Printf("preview gateway path=/preview/{token}/ public=%s://%s", cfg.PublicScheme, cfg.PublicHost)
 	} else {

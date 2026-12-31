@@ -22,6 +22,7 @@
     <p id="setupNotice" class="login-setup" hidden>这是首次启动。创建的第一个账号将成为平台管理员。</p>
     <form id="loginForm">
       <label>用户名<input name="login" autocomplete="username" required maxlength="64" autofocus></label>
+      <label id="chineseNameField" for="loginChineseName" hidden>中文名（选填）<input id="loginChineseName" name="chineseName" autocomplete="name" maxlength="32" placeholder="留空则使用用户名"></label>
       <label>密码<input name="password" type="password" autocomplete="current-password" required minlength="6" maxlength="72"></label>
       <label id="confirmField" hidden>确认密码<input name="confirm" type="password" autocomplete="new-password" maxlength="72"></label>
       <p id="passwordRule" class="login-rule" hidden>密码至少 6 个字符</p>

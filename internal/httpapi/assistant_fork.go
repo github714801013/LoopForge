@@ -1,13 +1,10 @@
 package httpapi
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -199,23 +196,7 @@ func copyForkAttachment(from, to int64, id, project string) (domain.AssistantAtt
 	if err != nil || len(data) > workbenchAttachmentLimit {
 		return domain.AssistantAttachment{}, os.ErrInvalid
 	}
-	token := make([]byte, 16)
-	if _, err = rand.Read(token); err != nil {
-		return domain.AssistantAttachment{}, err
-	}
-	record.ID = hex.EncodeToString(token)
-	dir := workbenchAttachmentDir(to)
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return domain.AssistantAttachment{}, err
-	}
-	if err = os.WriteFile(filepath.Join(dir, record.ID+".bin"), data, 0600); err != nil {
-		return domain.AssistantAttachment{}, err
-	}
-	raw, _ := json.Marshal(record)
-	if err = os.WriteFile(filepath.Join(dir, record.ID+".json"), raw, 0600); err != nil {
-		return domain.AssistantAttachment{}, err
-	}
-	return record.AssistantAttachment, nil
+	return saveWorkbenchAttachment(to, record.Name, record.MimeType, data, record.ProjectID)
 }
 
 // editSession replaces the main transcript from the edited user turn onward.
@@ -277,6 +258,7 @@ func (h *assistantHandlers) editSession(c *gin.Context) {
 	// available. A replacement can remove the reply that identifies its CLI.
 	source.Executor = h.forkExecutor(c, source, user.ID)
 	var target []domain.AssistantSession
+	replaced := source
 	resultOwner, resultID := owner, source.ID
 	if source.Shared && source.ParentSessionID != "" {
 		main, ok := h.repo.SharedAssistantSession(source.RootSessionID)
@@ -297,12 +279,15 @@ func (h *assistantHandlers) editSession(c *gin.Context) {
 			return
 		}
 		target = append(target, main)
+		replaced = main
 		resultOwner, resultID = main.UserID, main.ID
 	}
 	if err := h.repo.ReplaceAssistantTurn(source, *body.MessageIndex, edited, target...); err != nil {
 		c.JSON(409, gin.H{"error": err.Error()})
 		return
 	}
+	// 被替换会话的旧消息附件交给 GC 队列，由引用检查决定保留或删除。
+	h.queueConversationAttachments(replaced)
 	saved, _ := h.repo.AssistantSession(resultOwner, resultID)
 	saved.Executor = h.forkExecutor(c, saved, user.ID)
 	c.JSON(200, sanitizeAssistantSessionForViewer(saved, user.ID))

@@ -159,6 +159,25 @@ func (r *UsersRepo) UserByStaffID(staffID int) (domain.User, bool) {
 	return r.userQuery("u.staff_id=?", staffID)
 }
 
+// UpdateUserChineseName 只更新中文名与 updated_at，不触碰登录名、StaffID、
+// 部门、平台角色、停用状态或凭据等其余字段。
+func (r *UsersRepo) UpdateUserChineseName(id int64, chineseName string) (domain.User, error) {
+	if _, ok := r.User(id); !ok {
+		return domain.User{}, errors.New("user not found")
+	}
+	if err := r.DB.Model(&userRow{}).Where("id = ?", id).Updates(map[string]any{
+		"chinese_name": chineseName,
+		"updated_at":   time.Now().UTC(),
+	}).Error; err != nil {
+		return domain.User{}, err
+	}
+	user, ok := r.User(id)
+	if !ok {
+		return domain.User{}, errors.New("user not found")
+	}
+	return user, nil
+}
+
 func (r *UsersRepo) PutUser(v domain.User) error {
 	if v.LoginName == "" && v.StaffID == 0 && v.ID == 0 {
 		return errors.New("user loginName, staffId, or ID is required")

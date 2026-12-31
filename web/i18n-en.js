@@ -6224,3 +6224,14 @@ Object.assign(window.LF_I18N_EN,{
   "仅 macOS": "macOS only",
   "默认，不可修改": "Default, cannot be changed"
 });
+
+Object.assign(window.LF_I18N_EXACT_EN, {
+  "修改中文名":"Change Chinese name",
+  "中文名":"Chinese name",
+  "中文名（选填）":"Chinese name (optional)",
+  "留空则使用用户名":"Leave blank to use your username",
+  "留空则使用登录名":"Leave blank to use your login name",
+  "留空则不修改，至少 6 位":"Leave blank to keep the current password (min 6 characters)",
+  "中文名已保存":"Chinese name saved",
+  "中文名需为 1–32 个字符，请勿包含换行或控制字符，请修改后重试":"Chinese name must be 1–32 characters and must not contain line breaks or control characters. Please try again."
+});

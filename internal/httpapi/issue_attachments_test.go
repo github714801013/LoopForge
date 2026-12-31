@@ -20,6 +20,38 @@ import (
 	"agentflow/internal/runtime"
 )
 
+func TestIssueImagesS3DataFeedsClarifyAndConversation(t *testing.T) {
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "true")
+	f := cvBNewHTTPFixture(t)
+	enableIssueImageS3(t)
+	data := issueImagePNG(t, 91)
+	rec := createIssueWithImageUploads(t, f, "S3 image readers", []issueImageUpload{{name: "shot.png", data: data}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create issue: %d %s", rec.Code, rec.Body.String())
+	}
+	var saved domain.Issue
+	if err := json.Unmarshal(rec.Body.Bytes(), &saved); err != nil || saved.ID == "" {
+		t.Fatalf("created issue: %s", rec.Body.String())
+	}
+	images, err := f.s.IssueImages(saved.ID)
+	if err != nil || len(images) != 1 {
+		t.Fatalf("IssueImages: %+v err %v", images, err)
+	}
+	summary := issueAssetsClarifySummary(f.s, saved.ID)
+	if !strings.Contains(summary, "shot.png") || !strings.Contains(summary, fmt.Sprintf("%d bytes", len(data))) {
+		t.Fatalf("clarify summary missing S3 image bytes: %q", summary)
+	}
+	root := t.TempDir()
+	if err := writeConversationIssueAttachments(root, f.s, assistantRequest{referencedIssueIDs: []string{saved.ID}}); err != nil {
+		t.Fatalf("writeConversationIssueAttachments: %v", err)
+	}
+	target := filepath.Join(root, conversationIssueAttachmentPath(saved.ID, "img-"+images[0].ID, images[0].Name))
+	got, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("conversation image bytes mismatch: %d err %v", len(got), err)
+	}
+}
+
 func TestIssueAttachmentsCRUDPreviewSecurityAndAIContext(t *testing.T) {
 	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "true")
 	f := cvBNewHTTPFixture(t)
